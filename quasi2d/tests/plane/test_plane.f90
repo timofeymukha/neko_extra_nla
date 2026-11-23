@@ -6,7 +6,7 @@ program test_plane
   use mpi_f08
   use comm, only : NEKO_COMM, pe_rank, pe_size
   use num_types, only : dp, i8
-  use q2d_plane, only : plane_t, q2d_split_tol, q2d_lpt_group, q2d_tdist
+  use q2d_plane, only : plane_t, q2d_split_tol, q2d_lpt_group, q2d_tdist, q2d_tsw_mpi
   implicit none
   integer :: E, nr, nm, lx, np, nx, n, nn, i, j, k, ii, jj, ierr, md, c, l, bs, bi, bj
   integer, allocatable :: ia(:), ja(:), cnt(:), modes(:), rc(:), rd(:), ib(:), crow(:), ccol(:), cidx(:)
@@ -27,6 +27,8 @@ program test_plane
   call get_command_argument(4, arg); if (trim(arg) .eq. '-2') bs = 2
   call get_environment_variable('Q2D_ORDERING', arg)
   if (len_trim(arg) .gt. 0) read(arg, *) pl%ordering
+  call get_environment_variable('Q2D_G32', arg)
+  pl%g32 = len_trim(arg) .gt. 0
   shift = [1.0e-3_dp, 1.0_dp, 10.0_dp, 100.0_dp]
   lx = 8; np = lx - 1; nx = E * np + 1; nn = nx * nx; n = bs * nn
   ! pattern on every rank (rank 0 needs it; the others only n)
@@ -201,6 +203,7 @@ program test_plane
      print '(A,I0)', '  ordering ', pl%ordering_used
      print '(A,F8.3,A,F8.3,A,F8.4,A)', '  setup (incl. contributions) ', t1 - t0, ' s, factor ', t2 - t1, &
           ' s, sweep ', t3, ' s'
+     print '(A,2F8.4)', '  sweep (rank 0): all-reduce time fwd, bwd', q2d_tsw_mpi
      print '(A,4F8.4,A,3F8.3)', '  sweep (rank 0): local fwd, dist fwd, dist bwd, local bwd', pl%tsw, &
           '; factor: values, local, distributed', pl%tfac
      print '(A,I0,A,I0,A,I0,A,I0)', '  G entries per rank: max ', pl%ld_max, ' mean ', pl%ld_mean, &

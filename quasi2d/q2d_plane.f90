@@ -27,10 +27,11 @@
 !! local_index). Several modes (factorizations with the same pattern) and
 !! several right-hand sides per mode are solved in one pass.
 module q2d_plane
-  use num_types, only : dp, i8
+  use num_types, only : sp, dp, i8
   use q2d_spchol, only : spchol_t
   use comm, only : NEKO_COMM, pe_rank, pe_size
-  use mpi_f08, only : MPI_Comm, MPI_Bcast, MPI_Scatter, MPI_Scatterv, MPI_Allreduce, MPI_Alltoall, &
+  use mpi_f08, only : MPI_Comm, MPI_Comm_rank, MPI_Comm_size, MPI_Bcast, MPI_Scatter, MPI_Scatterv, &
+       MPI_Allreduce, MPI_Alltoall, &
        MPI_Alltoallv, MPI_Allgatherv, MPI_Comm_split, MPI_Comm_free, MPI_Reduce, MPI_INTEGER, &
        MPI_DOUBLE_PRECISION, MPI_SUM, MPI_MAX, MPI_IN_PLACE, MPI_UNDEFINED, MPI_Wtime
   use utils, only : neko_error
@@ -47,9 +48,12 @@ module q2d_plane
   real(kind=dp), public :: q2d_lpt_tol = 1.05_dp
   !> profiling of the distributed fronts: assembly, factorization, G rows
   real(kind=dp), public :: q2d_tdist(3) = 0.0_dp
+  !> profiling of the sweep: time in the distributed fronts' all-reduces (fwd, bwd)
+  real(kind=dp), public :: q2d_tsw_mpi(2) = 0.0_dp
 
   type :: gblk_t
      real(kind=dp), allocatable :: v(:)
+     real(kind=sp), allocatable :: s(:)   !< g32: the G rows in fp32 (instead of v)
   end type gblk_t
 
   type :: umat_t
@@ -57,12 +61,20 @@ module q2d_plane
   end type umat_t
 
   type, public :: plane_t
+     !> the ranks that solve this plane (default NEKO_COMM; extruded: a team)
+     type(MPI_Comm) :: comm
+     integer :: me = 0, np = 1
      integer :: n = 0                          !< order (plane dofs, "old" numbering)
      integer :: nmodes = 0
      logical :: ready = .false.
+     !> keep G in fp32 after the factorization (the sweep's arithmetic stays
+     !! fp64): half the memory and the sweep traffic, about 1e-7 relative error
+     logical :: g32 = .false.
      integer(kind=i8) :: nnz_l = 0
-     !> ordering (q2d_spchol: 0 auto, 1 nested dissection, 2 AMD) and the one used
+     !> ordering (q2d_spchol: 0 auto, 1 nested dissection, 2 AMD, 3 the
+     !! caller's uperm on the setup rank) and the one used
      integer :: ordering = 1
+     integer, allocatable :: uperm(:)
      integer :: ordering_used = 0
      !> every rank: its supernodes in postorder
      integer :: nsup = 0, ncol = 0, next = 0, dmax = 0
@@ -88,6 +100,7 @@ module q2d_plane
      integer, allocatable :: csup(:), cjc(:)   !< supernode and front column of every local column
      integer, allocatable :: sold(:), ssort(:), sspos(:) !< plane dof of every slot; sorted, and the slot of each
      integer, allocatable :: own_old(:)        !< every rank: owner of every plane dof
+     integer, allocatable :: pos_old(:)        !< every rank: elimination position of every plane dof
      !> one communicator per depth of the rank groups (have: this rank is in one)
      type(MPI_Comm), allocatable :: dcomm(:)
      logical, allocatable :: have(:)
@@ -109,6 +122,7 @@ module q2d_plane
      procedure, pass(this) :: factor => plane_factor
      procedure, pass(this) :: sweep => plane_sweep
      procedure, pass(this) :: local_index => plane_local_index
+     procedure, pass(this) :: lower => plane_lower
      procedure, pass(this) :: free => plane_free
      procedure, pass(this) :: dry_map => plane_dry_map
   end type plane_t
@@ -163,31 +177,60 @@ contains
   !> Ordering, symbolic factorization and mapping on rank 0 (ia, ja: the CSR
   !! pattern of the matrix, both triangles, on rank 0 only), then the
   !! structures to every rank and the group communicators. Collective.
-  subroutine plane_setup(this, n, nmodes, ia, ja)
+  !! comm: the ranks of this plane (default NEKO_COMM). Teams of equal size
+  !! (extruded): ccomm joins the ranks with the same rank in their team,
+  !! ordered by team, and lead is true in the first team; only the first team
+  !! orders and maps (rank 0 of comm), the other teams receive the same
+  !! structures through ccomm (ia, ja are then needed on that rank only).
+  subroutine plane_setup(this, n, nmodes, ia, ja, comm, ccomm, lead)
     class(plane_t), intent(inout) :: this
     integer, intent(in) :: n, nmodes
     integer, intent(in) :: ia(:), ja(:)
+    type(MPI_Comm), intent(in), optional :: comm, ccomm
+    logical, intent(in), optional :: lead
     integer :: P, ierr, cnt, pos, i, j, q, d, color, nch, ncmap, nrecv, nslot, l
     integer, allocatable :: buf(:), scnt(:), sdsp(:), ib(:), colors(:)
     integer(kind=i8) :: ld
+    logical :: first
     call this%free()
+    if (present(comm)) then
+       this%comm = comm
+    else
+       this%comm = NEKO_COMM
+    end if
+    call MPI_Comm_rank(this%comm, this%me, ierr)
+    call MPI_Comm_size(this%comm, this%np, ierr)
+    first = .true.
+    if (present(ccomm)) first = lead
     this%n = n
     this%nmodes = nmodes
-    P = pe_size
-    allocate(this%own_old(n), scnt(0:P - 1), sdsp(0:P - 1))
-    if (pe_rank .eq. 0) then
-       call setup_root(this, n, ia, ja, P, buf, scnt, sdsp)
-    else
-       allocate(buf(1))
-       scnt = 0; sdsp = 0
+    P = this%np
+    allocate(this%own_old(n), this%pos_old(n), scnt(0:P - 1), sdsp(0:P - 1))
+    if (first) then
+       if (this%me .eq. 0) then
+          call setup_root(this, n, ia, ja, P, buf, scnt, sdsp)
+       else
+          allocate(buf(1))
+          scnt = 0; sdsp = 0
+       end if
+       call MPI_Bcast(this%own_old, n, MPI_INTEGER, 0, this%comm, ierr)
+       call MPI_Bcast(this%pos_old, n, MPI_INTEGER, 0, this%comm, ierr)
+       call MPI_Bcast(this%nnz_l, 1, MPI_INTEGER8_(), 0, this%comm, ierr)
+       ! the structures
+       call MPI_Scatter(scnt, 1, MPI_INTEGER, nrecv, 1, MPI_INTEGER, 0, this%comm, ierr)
+       allocate(ib(max(nrecv, 1)))
+       call MPI_Scatterv(buf, scnt, sdsp, MPI_INTEGER, ib, nrecv, MPI_INTEGER, 0, this%comm, ierr)
+       deallocate(buf)
     end if
-    call MPI_Bcast(this%own_old, n, MPI_INTEGER, 0, NEKO_COMM, ierr)
-    call MPI_Bcast(this%nnz_l, 1, MPI_INTEGER8_(), 0, NEKO_COMM, ierr)
-    ! the structures
-    call MPI_Scatter(scnt, 1, MPI_INTEGER, nrecv, 1, MPI_INTEGER, 0, NEKO_COMM, ierr)
-    allocate(ib(max(nrecv, 1)))
-    call MPI_Scatterv(buf, scnt, sdsp, MPI_INTEGER, ib, nrecv, MPI_INTEGER, 0, NEKO_COMM, ierr)
-    deallocate(buf)
+    if (present(ccomm)) then
+       ! the same structures for the same rank of every other team
+       call MPI_Bcast(this%own_old, n, MPI_INTEGER, 0, ccomm, ierr)
+       call MPI_Bcast(this%pos_old, n, MPI_INTEGER, 0, ccomm, ierr)
+       call MPI_Bcast(this%nnz_l, 1, MPI_INTEGER8_(), 0, ccomm, ierr)
+       call MPI_Bcast(nrecv, 1, MPI_INTEGER, 0, ccomm, ierr)
+       if (.not. first) allocate(ib(max(nrecv, 1)))
+       call MPI_Bcast(ib, max(nrecv, 1), MPI_INTEGER, 0, ccomm, ierr)
+    end if
     ! parse: [nsup, ncol, nslot, dmax, colors(0:dmax),
     !         per supernode (k, m, g0, gs, dep, par, nch),
     !         rows (slots), cmap (supernodes with a parent),
@@ -210,7 +253,7 @@ contains
          this%sgs(i) = ib(pos + 4); this%sdep(i) = ib(pos + 5); this%spar(i) = ib(pos + 6)
          nch = ib(pos + 7)
          pos = pos + 7
-         q = pe_rank - this%sg0(i)
+         q = this%me - this%sg0(i)
          this%snb(i) = rowblk(this%sm(i), this%sgs(i))
          this%nown(i) = ncnt(this%sm(i), q, this%sgs(i), this%snb(i))
          this%nlow(i) = ncnt(this%sk(i), q, this%sgs(i), this%snb(i))
@@ -277,7 +320,7 @@ contains
        color = colors(d)
        this%have(d) = color .ge. 0
        if (.not. this%have(d)) color = MPI_UNDEFINED
-       call MPI_Comm_split(NEKO_COMM, color, pe_rank, this%dcomm(d), ierr)
+       call MPI_Comm_split(this%comm, color, this%me, this%dcomm(d), ierr)
     end do
     ! old -> local column, old -> slot; supernode and front column of every local column
     allocate(this%csort(this%ncol), this%cpos(this%ncol))
@@ -294,7 +337,7 @@ contains
     call sort_pair(this%ssort, this%sspos, nslot)
     allocate(this%csup(this%ncol), this%cjc(this%ncol))
     do i = 1, this%nsup
-       q = pe_rank - this%sg0(i)
+       q = this%me - this%sg0(i)
        do l = 1, this%nlow(i)
           this%csup(this%c0(i) + l - 1) = i
           this%cjc(this%c0(i) + l - 1) = rrow(l, q, this%sgs(i), this%snb(i))
@@ -305,11 +348,11 @@ contains
     allocate(this%t(1, 1), this%zb(1))
     ! balance
     ld = this%boff(this%nsup + 1)
-    call MPI_Reduce(ld, this%ld_max, 1, MPI_INTEGER8_(), MPI_MAX, 0, NEKO_COMM, ierr)
-    call MPI_Reduce(ld, this%ld_mean, 1, MPI_INTEGER8_(), MPI_SUM, 0, NEKO_COMM, ierr)
+    call MPI_Reduce(ld, this%ld_max, 1, MPI_INTEGER8_(), MPI_MAX, 0, this%comm, ierr)
+    call MPI_Reduce(ld, this%ld_mean, 1, MPI_INTEGER8_(), MPI_SUM, 0, this%comm, ierr)
     this%ld_mean = this%ld_mean / P
     cnt = count(this%sgs(1:this%nsup) .gt. 1)
-    call MPI_Reduce(cnt, this%nd_max, 1, MPI_INTEGER, MPI_MAX, 0, NEKO_COMM, ierr)
+    call MPI_Reduce(cnt, this%nd_max, 1, MPI_INTEGER, MPI_MAX, 0, this%comm, ierr)
     this%ready = .true.
   end subroutine plane_setup
 
@@ -330,9 +373,13 @@ contains
     integer :: dmax
     ! ordering and symbolic factorization
     sc%ordering = this%ordering
+    if (this%ordering .eq. 3) call move_alloc(this%uperm, sc%uperm)
     call sc%analyse(n, ia, ja)
     this%nnz_l = sc%nnz_l
     this%ordering_used = sc%ordering_used
+    do j = 1, n
+       this%pos_old(sc%perm(j)) = j
+    end do
     ns = sc%nsuper
     allocate(kk(ns), mm(ns), Wt(ns), nsz(ns), head(ns), nxt(ns))
     do s = 1, ns
@@ -632,7 +679,7 @@ contains
     integer, allocatable :: buf(:)
     integer :: scnt(0:P - 1), sdsp(0:P - 1)
     call this%free()
-    allocate(this%own_old(n))
+    allocate(this%own_old(n), this%pos_old(n))
     call setup_root(this, n, ia, ja, P, buf, scnt, sdsp, loads)
     call this%free()
   end subroutine plane_dry_map
@@ -649,8 +696,9 @@ contains
 
   !> The pattern of the matrix contributions of this rank: the i-th one adds
   !! to entry (crow(i), ccol(i)) (plane dofs; any number of contributions to
-  !! an entry, from any ranks; both triangles, each triangle entry is used
-  !! from its lower-triangle copy). Every contribution goes to the owner of
+  !! an entry, from any ranks; both triangles may be given, only the lower-
+  !! triangle copies (lower(crow, ccol)) are used and sent; the caller may
+  !! leave the others out). Every contribution goes to the owner of
   !! its column, which keeps the entries of its fronts' columns. pin: a plane
   !! dof whose row and column factor() may replace by the identity (0: none).
   !! Collective.
@@ -658,15 +706,15 @@ contains
     class(plane_t), intent(inout) :: this
     integer, intent(in) :: nc, pin
     integer, intent(in) :: crow(nc), ccol(nc)
-    integer :: P, i, j, d, l, s, q, fr, m, nrv, ierr, nk, nu
-    integer, allocatable :: sb(:), rb(:), fill(:), slot(:), rs(:), rjc(:), code(:), cnt(:), ord(:), posw(:), &
-         key(:), kpos(:)
-    P = pe_size
+    integer :: P, i, j, d, s, q, fr, m, nrv, ierr, nk, nu, jc, mx
+    integer, allocatable :: sb(:), rb(:), fill(:), lc(:), cnt(:), ord(:), posw(:), key(:), kpos(:)
+    P = this%np
     if (allocated(this%cspos)) deallocate(this%cspos, this%cscnt, this%csdsp, this%crcnt, this%crdsp, this%rmap)
     allocate(this%cspos(max(nc, 1)), this%cscnt(0:P - 1), this%csdsp(0:P - 1), this%crcnt(0:P - 1), &
          this%crdsp(0:P - 1), fill(0:P - 1))
     this%cscnt = 0
     do i = 1, nc
+       if (.not. this%lower(crow(i), ccol(i))) cycle
        d = this%own_old(ccol(i))
        this%cscnt(d) = this%cscnt(d) + 1
     end do
@@ -674,16 +722,18 @@ contains
     do d = 1, P - 1
        this%csdsp(d) = this%csdsp(d - 1) + this%cscnt(d - 1)
     end do
-    allocate(sb(max(2 * nc, 1)))
+    allocate(sb(max(2 * sum(this%cscnt), 1)))
     fill = 0
     do i = 1, nc
+       this%cspos(i) = 0
+       if (.not. this%lower(crow(i), ccol(i))) cycle
        d = this%own_old(ccol(i))
        fill(d) = fill(d) + 1
        this%cspos(i) = this%csdsp(d) + fill(d)
        sb(2 * this%cspos(i) - 1) = crow(i)
        sb(2 * this%cspos(i)) = ccol(i)
     end do
-    call MPI_Alltoall(this%cscnt, 1, MPI_INTEGER, this%crcnt, 1, MPI_INTEGER, NEKO_COMM, ierr)
+    call MPI_Alltoall(this%cscnt, 1, MPI_INTEGER, this%crcnt, 1, MPI_INTEGER, this%comm, ierr)
     this%crdsp(0) = 0
     do d = 1, P - 1
        this%crdsp(d) = this%crdsp(d - 1) + this%crcnt(d - 1)
@@ -691,34 +741,34 @@ contains
     nrv = sum(this%crcnt)
     allocate(rb(max(2 * nrv, 1)))
     call MPI_Alltoallv(sb, 2 * this%cscnt, 2 * this%csdsp, MPI_INTEGER, rb, 2 * this%crcnt, 2 * this%crdsp, &
-         MPI_INTEGER, NEKO_COMM, ierr)
+         MPI_INTEGER, this%comm, ierr)
     deallocate(sb)
-    ! every received contribution: supernode, front column, slot of its row
-    allocate(slot(max(nrv, 1)), rs(max(nrv, 1)), rjc(max(nrv, 1)), code(max(nrv, 1)), this%rmap(max(nrv, 1)))
-    do j = 1, nrv
-       l = this%local_index(rb(2 * j))
-       if (l .eq. 0) call neko_error('quasi2d: a matrix contribution sent to a rank that does not own its column')
-       rs(j) = this%csup(l); rjc(j) = this%cjc(l)
-       slot(j) = slot_of(rb(2 * j - 1))
-    end do
-    ! front rows by supernode: position (jc - 1) m + fr, 0 for upper-triangle copies
-    allocate(cnt(this%nsup + 1), ord(max(nrv, 1)), posw(this%ncol + this%next))
+    ! every received contribution, grouped by the supernode of its column
+    ! (counting sort); few work arrays, since this is the setup's memory peak
+    allocate(lc(max(nrv, 1)), this%rmap(max(nrv, 1)), cnt(this%nsup + 1), ord(max(nrv, 1)), &
+         posw(this%ncol + this%next))
     cnt = 0
     do j = 1, nrv
-       cnt(rs(j) + 1) = cnt(rs(j) + 1) + 1
+       lc(j) = this%local_index(rb(2 * j))
+       if (lc(j) .eq. 0) call neko_error('quasi2d: a matrix contribution sent to a rank that does not own its column')
+       cnt(this%csup(lc(j)) + 1) = cnt(this%csup(lc(j)) + 1) + 1
     end do
+    mx = maxval(cnt)
     cnt(1) = 0
     do s = 1, this%nsup
        cnt(s + 1) = cnt(s + 1) + cnt(s)
     end do
     do j = 1, nrv
-       cnt(rs(j)) = cnt(rs(j)) + 1
-       ord(cnt(rs(j))) = j
+       s = this%csup(lc(j))
+       cnt(s) = cnt(s) + 1
+       ord(cnt(s)) = j
     end do
     ! (cnt(s) is now the end of supernode s's range; the start is cnt(s - 1) + 1)
+    ! front positions (jc - 1) m + fr of the lower-triangle ones, unique per
+    ! supernode: rmap(j) the entry, 0 for upper-triangle copies
     posw = 0
     this%aoff(1) = 0
-    allocate(key(max(nrv, 1)), kpos(max(nrv, 1)))
+    allocate(key(max(mx, 1)), kpos(max(mx, 1)))
     if (allocated(this%apos)) deallocate(this%apos)
     allocate(this%apos(max(nrv, 1)))
     nk = 0
@@ -730,14 +780,14 @@ contains
        nu = 0
        do i = merge(1, cnt(max(s - 1, 1)) + 1, s .eq. 1), cnt(s)
           j = ord(i)
-          fr = 0
-          if (slot(j) .gt. 0) fr = posw(slot(j))
-          if (fr .lt. rjc(j)) then
-             code(j) = 0
+          jc = this%cjc(lc(j))
+          fr = slot_of(rb(2 * j - 1))
+          if (fr .gt. 0) fr = posw(fr)
+          if (fr .lt. jc) then
+             this%rmap(j) = 0
           else
-             code(j) = (rjc(j) - 1) * m + fr
              nu = nu + 1
-             key(nu) = code(j); kpos(nu) = j
+             key(nu) = (jc - 1) * m + fr; kpos(nu) = j
           end if
        end do
        do q = 1, m
@@ -752,16 +802,14 @@ contains
           else if (key(i) .ne. key(i - 1)) then
              d = d + 1
           end if
-          code(kpos(i)) = -(nk + d)
+          this%rmap(kpos(i)) = nk + d
           key(d) = key(i)
        end do
        this%apos(nk + 1:nk + d) = key(1:d)
        nk = nk + d
        this%aoff(s + 1) = nk
     end do
-    do j = 1, nrv
-       this%rmap(j) = max(-code(j), 0)
-    end do
+    deallocate(lc, ord, key, kpos)
     ! the pinned row and column
     if (allocated(this%apin)) deallocate(this%apin)
     allocate(this%apin(max(nk, 1)))
@@ -776,6 +824,8 @@ contains
           end if
        end do
     end if
+    deallocate(rb)
+    if (nk .lt. size(this%apos)) this%apos = this%apos(1:max(nk, 1))
     this%contrib = .true.
 
   contains
@@ -811,17 +861,17 @@ contains
     logical, intent(in) :: pin
     real(kind=dp), allocatable :: sb(:), rb(:), av(:), fw(:)
     type(umat_t), allocatable :: upd(:)
-    integer :: ierr, na, i, e, k, m, c, mu, ii, jj, info, j
+    integer :: ierr, na, i, e, k, m, c, mu, ii, jj, info, j, ipass
     real(kind=dp) :: t0, t1, ts
     if (.not. this%contrib) call neko_error('quasi2d: plane factor before contrib_setup')
     ts = MPI_Wtime(); t0 = ts
     ! 1. the contributions to the owners of their columns, summed per entry
-    allocate(sb(max(nc, 1)), rb(max(sum(this%crcnt), 1)))
+    allocate(sb(max(sum(this%cscnt), 1)), rb(max(sum(this%crcnt), 1)))
     do i = 1, nc
-       sb(this%cspos(i)) = cval(i)
+       if (this%cspos(i) .gt. 0) sb(this%cspos(i)) = cval(i)
     end do
     call MPI_Alltoallv(sb, this%cscnt, this%csdsp, MPI_DOUBLE_PRECISION, rb, this%crcnt, this%crdsp, &
-         MPI_DOUBLE_PRECISION, NEKO_COMM, ierr)
+         MPI_DOUBLE_PRECISION, this%comm, ierr)
     na = this%aoff(this%nsup + 1)
     allocate(av(max(na, 1)))
     av = 0.0_dp
@@ -836,11 +886,20 @@ contains
        end do
     end if
     t1 = MPI_Wtime(); this%tfac(1) = this%tfac(1) + (t1 - t0); t0 = t1
-    if (.not. allocated(this%g(md)%v)) allocate(this%g(md)%v(max(this%boff(this%nsup + 1), 1_i8)))
+    ! G: fp64, or with g32 converted front by front (no fp64 copy of the whole factor)
+    if (this%g32) then
+       if (.not. allocated(this%g(md)%s)) allocate(this%g(md)%s(max(this%boff(this%nsup + 1), 1_i8)))
+    else
+       if (.not. allocated(this%g(md)%v)) allocate(this%g(md)%v(max(this%boff(this%nsup + 1), 1_i8)))
+    end if
     allocate(upd(this%nsup))
-    ! 2. the fronts in postorder
+    ! 2. the fronts: first all local ones (their subtrees are local), then the
+    ! distributed ones in postorder (plain postorder makes a rank wait at a
+    ! distributed front for ranks whose local subtrees come later)
+    do ipass = 1, 2
     do i = 1, this%nsup
        k = this%sk(i); m = this%sm(i)
+       if ((this%sgs(i) .eq. 1) .neqv. (ipass .eq. 1)) cycle
        if (this%sgs(i) .eq. 1) then
           if (allocated(fw)) then
              if (size(fw) .lt. m * m) deallocate(fw)
@@ -891,12 +950,17 @@ contains
           call dtrtri('L', 'N', k, fw, m, info)
           if (info .ne. 0) call neko_error('quasi2d: dtrtri failed')
           if (m .gt. k) call dtrmm('R', 'L', 'N', 'N', m - k, k, 1.0_dp, fw, m, fw(k + 1), m)
-          this%g(md)%v(this%boff(i) + 1:this%boff(i) + int(m, i8) * k) = fw(1:m * k)
+          if (this%g32) then
+             this%g(md)%s(this%boff(i) + 1:this%boff(i) + int(m, i8) * k) = real(fw(1:m * k), sp)
+          else
+             this%g(md)%v(this%boff(i) + 1:this%boff(i) + int(m, i8) * k) = fw(1:m * k)
+          end if
           t1 = MPI_Wtime(); this%tfac(2) = this%tfac(2) + (t1 - t0); t0 = t1
        else
           call dist_front(this, i, md, av, upd)
           t1 = MPI_Wtime(); this%tfac(3) = this%tfac(3) + (t1 - t0); t0 = t1
        end if
+    end do
     end do
     this%fresh(md) = .true.
     this%t_factor = this%t_factor + (MPI_Wtime() - ts)
@@ -918,7 +982,7 @@ contains
     type(MPI_Comm) :: cm
     tq = MPI_Wtime()
     k = this%sk(i); m = this%sm(i); g = this%sgs(i)
-    me = pe_rank - this%sg0(i)
+    me = this%me - this%sg0(i)
     nown = this%nown(i); nlow = this%nlow(i); nb = this%snb(i)
     cm = this%dcomm(this%sdep(i))
     allocate(FT(m, max(nown, 1)))
@@ -936,7 +1000,7 @@ contains
        c = this%chh(ch)
        if (c .eq. 0) cycle
        mu = this%chm(ch) - this%chk(ch)
-       q = pe_rank - this%chg0(ch)
+       q = this%me - this%chg0(ch)
        nbc = rowblk(this%chm(ch), this%chgs(ch))
        do ii = 1, mu
           fr = this%chk(ch) + ii
@@ -965,7 +1029,7 @@ contains
        c = this%chh(ch)
        if (c .eq. 0) cycle
        mu = this%chm(ch) - this%chk(ch)
-       q = pe_rank - this%chg0(ch)
+       q = this%me - this%chg0(ch)
        nbc = rowblk(this%chm(ch), this%chgs(ch))
        do ii = 1, mu
           fr = this%chk(ch) + ii
@@ -1011,7 +1075,16 @@ contains
     if (any(fill .ne. rdsp + rcnt)) call neko_error('quasi2d: extend-add count mismatch')
     q2d_tdist(1) = q2d_tdist(1) + (MPI_Wtime() - tq)
     ! partial factorization and the G rows (transposed: GT(k, nown))
-    call dist_chol(FT, m, nown, k, g, me, nb, cm, this%g(md)%v(this%boff(i) + 1:this%boff(i + 1)))
+    if (this%g32) then
+       block
+         real(kind=dp), allocatable :: gt(:)
+         allocate(gt(max(this%boff(i + 1) - this%boff(i), 1_i8)))
+         call dist_chol(FT, m, nown, k, g, me, nb, cm, gt)
+         this%g(md)%s(this%boff(i) + 1:this%boff(i + 1)) = real(gt(1:this%boff(i + 1) - this%boff(i)), sp)
+       end block
+    else
+       call dist_chol(FT, m, nown, k, g, me, nb, cm, this%g(md)%v(this%boff(i) + 1:this%boff(i + 1)))
+    end if
     if (this%spar(i) .ne. 0 .and. m .gt. k) then
        allocate(upd(i)%u(m - k, max(nown - nlow, 1)))
        if (nown .gt. nlow) upd(i)%u(:, 1:nown - nlow) = FT(k + 1:m, nlow + 1:nown)
@@ -1135,7 +1208,7 @@ contains
     integer, intent(in) :: modes(na)
     real(kind=dp), intent(inout) :: Y(ld, nr, na)
     integer :: a, i, ierr, k, m, g, me, nown, q, l, fr, c, mx, nz, nb
-    real(kind=dp) :: tt0
+    real(kind=dp) :: tt0, tq0
     mx = 1
     do i = 1, this%nsup
        mx = max(mx, this%sm(i), this%nown(i))
@@ -1148,18 +1221,24 @@ contains
        deallocate(this%zb)
        allocate(this%zb(mx * nr * na))
     end if
-    ! forward
+    ! forward: first all local supernodes (their subtrees are local), then the
+    ! distributed ones in postorder; in plain postorder a rank would wait at a
+    ! distributed front for ranks whose local subtrees come later in the
+    ! order, which serializes the sweep across the group
+    tt0 = MPI_Wtime()
     do i = 1, this%nsup
-       tt0 = MPI_Wtime()
-       k = this%sk(i); m = this%sm(i); g = this%sgs(i)
-       if (g .eq. 1) then
+       if (this%sgs(i) .eq. 1) then
           do a = 1, na
              call fwd(i, modes(a), Y(:, :, a))
           end do
-          this%tsw(1) = this%tsw(1) + (MPI_Wtime() - tt0)
-          cycle
        end if
-       me = pe_rank - this%sg0(i); nown = this%nown(i); nb = this%snb(i)
+    end do
+    this%tsw(1) = this%tsw(1) + (MPI_Wtime() - tt0)
+    do i = 1, this%nsup
+       tt0 = MPI_Wtime()
+       k = this%sk(i); m = this%sm(i); g = this%sgs(i)
+       if (g .eq. 1) cycle
+       me = this%me - this%sg0(i); nown = this%nown(i); nb = this%snb(i)
        nz = m * nr * na
        do a = 1, na
           do c = 1, nr
@@ -1169,12 +1248,19 @@ contains
              end do
           end do
        end do
+       tq0 = MPI_Wtime()
        call MPI_Allreduce(MPI_IN_PLACE, this%zb(1:nz), nz, MPI_DOUBLE_PRECISION, MPI_SUM, &
             this%dcomm(this%sdep(i)), ierr)
+       q2d_tsw_mpi(1) = q2d_tsw_mpi(1) + (MPI_Wtime() - tq0)
        if (nown .gt. 0) then
           do a = 1, na
-             call dgemm('T', 'N', nown, nr, k, 1.0_dp, this%g(modes(a))%v(this%boff(i) + 1), k, &
-                  this%zb(1 + m * nr * (a - 1)), m, 0.0_dp, this%t, size(this%t, 1))
+             if (this%g32) then
+                call gemv_t32(k, nown, nr, this%g(modes(a))%s(this%boff(i) + 1), &
+                     this%zb(1 + m * nr * (a - 1)), m, this%t, size(this%t, 1))
+             else
+                call dgemm('T', 'N', nown, nr, k, 1.0_dp, this%g(modes(a))%v(this%boff(i) + 1), k, &
+                     this%zb(1 + m * nr * (a - 1)), m, 0.0_dp, this%t, size(this%t, 1))
+             end if
              do l = 1, nown
                 fr = rrow(l, me, g, nb)
                 do c = 1, nr
@@ -1190,18 +1276,12 @@ contains
        end if
        this%tsw(2) = this%tsw(2) + (MPI_Wtime() - tt0)
     end do
-    ! backward
+    ! backward: the distributed supernodes (reverse postorder), then all local ones
     do i = this%nsup, 1, -1
        tt0 = MPI_Wtime()
        k = this%sk(i); m = this%sm(i); g = this%sgs(i)
-       if (g .eq. 1) then
-          do a = 1, na
-             call bwd(i, modes(a), Y(:, :, a))
-          end do
-          this%tsw(4) = this%tsw(4) + (MPI_Wtime() - tt0)
-          cycle
-       end if
-       me = pe_rank - this%sg0(i); nown = this%nown(i); nb = this%snb(i)
+       if (g .eq. 1) cycle
+       me = this%me - this%sg0(i); nown = this%nown(i); nb = this%snb(i)
        nz = k * nr * na
        this%zb(1:nz) = 0.0_dp
        if (nown .gt. 0) then
@@ -1216,12 +1296,19 @@ contains
                    end if
                 end do
              end do
-             call dgemm('N', 'N', k, nr, nown, 1.0_dp, this%g(modes(a))%v(this%boff(i) + 1), k, &
-                  this%t, size(this%t, 1), 0.0_dp, this%zb(1 + k * nr * (a - 1)), k)
+             if (this%g32) then
+                call gemv_n32(k, nown, nr, this%g(modes(a))%s(this%boff(i) + 1), this%t, size(this%t, 1), &
+                     this%zb(1 + k * nr * (a - 1)), k)
+             else
+                call dgemm('N', 'N', k, nr, nown, 1.0_dp, this%g(modes(a))%v(this%boff(i) + 1), k, &
+                     this%t, size(this%t, 1), 0.0_dp, this%zb(1 + k * nr * (a - 1)), k)
+             end if
           end do
        end if
+       tq0 = MPI_Wtime()
        call MPI_Allreduce(MPI_IN_PLACE, this%zb(1:nz), nz, MPI_DOUBLE_PRECISION, MPI_SUM, &
             this%dcomm(this%sdep(i)), ierr)
+       q2d_tsw_mpi(2) = q2d_tsw_mpi(2) + (MPI_Wtime() - tq0)
        do a = 1, na
           do c = 1, nr
              do q = 1, k
@@ -1231,6 +1318,15 @@ contains
        end do
        this%tsw(3) = this%tsw(3) + (MPI_Wtime() - tt0)
     end do
+    tt0 = MPI_Wtime()
+    do i = this%nsup, 1, -1
+       if (this%sgs(i) .eq. 1) then
+          do a = 1, na
+             call bwd(i, modes(a), Y(:, :, a))
+          end do
+       end if
+    end do
+    this%tsw(4) = this%tsw(4) + (MPI_Wtime() - tt0)
 
   contains
 
@@ -1240,7 +1336,9 @@ contains
       real(kind=dp), intent(inout) :: Ya(ld, nr)
       integer :: kk, mm, f, qq, cc
       kk = this%sk(ii); mm = this%sm(ii); f = this%c0(ii)
-      if (nr .eq. 1) then
+      if (this%g32) then
+         call gemv_n32(mm, kk, nr, this%g(md)%s(this%boff(ii) + 1), Ya(f, 1), ld, this%t, size(this%t, 1))
+      else if (nr .eq. 1) then
          call dgemv('N', mm, kk, 1.0_dp, this%g(md)%v(this%boff(ii) + 1), mm, Ya(f, 1), 1, 0.0_dp, &
               this%t(1, 1), 1)
       else
@@ -1267,7 +1365,9 @@ contains
             this%t(qq, cc) = -Ya(this%srow(this%roff(ii) + qq - 1), cc)
          end do
       end do
-      if (nr .eq. 1) then
+      if (this%g32) then
+         call gemv_t32(mm, kk, nr, this%g(md)%s(this%boff(ii) + 1), this%t, size(this%t, 1), Ya(f, 1), ld)
+      else if (nr .eq. 1) then
          call dgemv('T', mm, kk, 1.0_dp, this%g(md)%v(this%boff(ii) + 1), mm, this%t(1, 1), 1, 0.0_dp, &
               Ya(f, 1), 1)
       else
@@ -1277,6 +1377,91 @@ contains
     end subroutine bwd
 
   end subroutine plane_sweep
+
+  !> y(1:m, c) = A x(1:k, c), c = 1..nr, with A (m x k) in fp32 and the
+  !! arithmetic in fp64 (the sweep with g32; bandwidth bound like dgemv)
+  subroutine gemv_n32(m, k, nr, A, x, ldx, y, ldy)
+    integer, intent(in) :: m, k, nr, ldx, ldy
+    real(kind=sp), intent(in) :: A(m, k)
+    real(kind=dp), intent(in) :: x(ldx, nr)
+    real(kind=dp), intent(inout) :: y(ldy, nr)
+    integer :: i, j, c
+    real(kind=dp) :: x1, x2, x3, x4
+    ! the columns of A in blocks of four (from memory once), all right-hand
+    ! sides per block (the block again from cache)
+    do c = 1, nr
+       y(1:m, c) = 0.0_dp
+    end do
+    j = 1
+    do while (j + 3 .le. k)
+       do c = 1, nr
+          x1 = x(j, c); x2 = x(j + 1, c); x3 = x(j + 2, c); x4 = x(j + 3, c)
+          do i = 1, m
+             y(i, c) = y(i, c) + real(A(i, j), dp) * x1 + real(A(i, j + 1), dp) * x2 &
+                  + real(A(i, j + 2), dp) * x3 + real(A(i, j + 3), dp) * x4
+          end do
+       end do
+       j = j + 4
+    end do
+    do while (j .le. k)
+       do c = 1, nr
+          x1 = x(j, c)
+          do i = 1, m
+             y(i, c) = y(i, c) + real(A(i, j), dp) * x1
+          end do
+       end do
+       j = j + 1
+    end do
+  end subroutine gemv_n32
+
+  !> y(1:k, c) = A^T x(1:m, c), c = 1..nr, A (m x k) in fp32, fp64 arithmetic
+  !! (eight partial sums, so that the reduction vectorizes without fast-math)
+  subroutine gemv_t32(m, k, nr, A, x, ldx, y, ldy)
+    integer, intent(in) :: m, k, nr, ldx, ldy
+    real(kind=sp), intent(in) :: A(m, k)
+    real(kind=dp), intent(in) :: x(ldx, nr)
+    real(kind=dp), intent(inout) :: y(ldy, nr)
+    integer :: i, j, c, m8
+    real(kind=dp) :: s8(8), s1, s2(8), s3
+    m8 = m - mod(m, 8)
+    if (nr .eq. 2) then
+       do j = 1, k
+          s8 = 0.0_dp; s2 = 0.0_dp
+          do i = 1, m8, 8
+             s8 = s8 + real(A(i:i + 7, j), dp) * x(i:i + 7, 1)
+             s2 = s2 + real(A(i:i + 7, j), dp) * x(i:i + 7, 2)
+          end do
+          s1 = sum(s8); s3 = sum(s2)
+          do i = m8 + 1, m
+             s1 = s1 + real(A(i, j), dp) * x(i, 1)
+             s3 = s3 + real(A(i, j), dp) * x(i, 2)
+          end do
+          y(j, 1) = s1; y(j, 2) = s3
+       end do
+       return
+    end if
+    do j = 1, k
+       do c = 1, nr
+          s8 = 0.0_dp
+          do i = 1, m8, 8
+             s8 = s8 + real(A(i:i + 7, j), dp) * x(i:i + 7, c)
+          end do
+          s1 = sum(s8)
+          do i = m8 + 1, m
+             s1 = s1 + real(A(i, j), dp) * x(i, c)
+          end do
+          y(j, c) = s1
+       end do
+    end do
+  end subroutine gemv_t32
+
+  !> entry (r, c) of plane dofs is in the lower triangle of the eliminated
+  !! matrix (r eliminated with or after c): the copy factor() uses
+  logical function plane_lower(this, r, c)
+    class(plane_t), intent(in) :: this
+    integer, intent(in) :: r, c
+    plane_lower = this%pos_old(r) .ge. this%pos_old(c)
+  end function plane_lower
 
   !> local column of plane dof old on this rank (0: not owned here)
   integer function plane_local_index(this, old) result(l)
@@ -1304,6 +1489,7 @@ contains
     if (allocated(this%g)) then
        do i = 1, size(this%g)
           if (allocated(this%g(i)%v)) deallocate(this%g(i)%v)
+          if (allocated(this%g(i)%s)) deallocate(this%g(i)%s)
        end do
        deallocate(this%g)
     end if
@@ -1330,6 +1516,7 @@ contains
     if (allocated(this%cold)) deallocate(this%cold)
     if (allocated(this%csort)) deallocate(this%csort, this%cpos)
     if (allocated(this%own_old)) deallocate(this%own_old)
+    if (allocated(this%pos_old)) deallocate(this%pos_old)
     if (allocated(this%t)) deallocate(this%t)
     if (allocated(this%zb)) deallocate(this%zb)
     this%ready = .false.

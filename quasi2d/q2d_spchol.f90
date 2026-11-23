@@ -24,6 +24,7 @@ module q2d_spchol
   type, public :: spchol_t
      integer :: n = 0
      integer, allocatable :: perm(:)          !< new -> old
+     integer, allocatable :: uperm(:)         !< ordering 3: the caller's ordering (new -> old)
      integer, allocatable :: iperm(:)         !< old -> new
      integer :: nsuper = 0
      integer, allocatable :: sfc(:)           !< first column of each supernode (nsuper + 1)
@@ -92,6 +93,12 @@ contains
     if (n .le. 0) return
     call system_clock(t0, rate)
     select case (this%ordering)
+    case (3)
+       if (.not. allocated(this%uperm)) error stop 'q2d_spchol: ordering 3 without uperm'
+       if (size(this%uperm) .ne. n) error stop 'q2d_spchol: uperm has the wrong size'
+       allocate(this%perm(n))
+       this%perm = this%uperm
+       this%ordering_used = 3
     case (1)
        call nd_order(n, ia, ja, this%nd_leaf, this%perm)
        this%ordering_used = 1

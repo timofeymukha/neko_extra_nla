@@ -48,13 +48,16 @@ module extruded
   use comm, only : NEKO_COMM, pe_rank, pe_size
   use mpi_f08, only : MPI_Allreduce, MPI_Allgather, MPI_Allgatherv, MPI_Alltoall, MPI_Alltoallv, &
        MPI_IN_PLACE, MPI_INTEGER, MPI_INTEGER8, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_MAX, MPI_MIN, &
-       MPI_LOR, MPI_LOGICAL, MPI_Wtime
+       MPI_LOR, MPI_LOGICAL, MPI_Wtime, MPI_Comm, MPI_Comm_split, MPI_UNDEFINED, MPI_Gather, MPI_Gatherv, &
+       MPI_Scatterv, MPI_Bcast, MPI_Barrier, MPI_Request, MPI_Isend, MPI_Irecv, MPI_Waitall, &
+       MPI_STATUSES_IGNORE, MPI_Comm_free
   use utils, only : neko_error
   use logger, only : neko_log, LOG_SIZE
   use neko_config, only : NEKO_BCKND_DEVICE, NEKO_DEVICE_MPI
   use device, only : device_get_ptr, device_memcpy, device_map, device_unmap, device_sync, &
        HOST_TO_DEVICE, DEVICE_TO_HOST
   use ext_spchol, only : spchol_t
+  use q2d_plane, only : plane_t
   use, intrinsic :: iso_c_binding
   implicit none
   private
@@ -71,6 +74,34 @@ module extruded
      integer :: m(2) = 0       !< local mode index (1-based, in this rank's mode list)
      real(kind=dp) :: lam = 0.0_dp
   end type slot_t
+
+  !> The scalable CPU path (ext_setup_cpu): teams of ranks, each solving its
+  !! mode groups on a plane distributed over the team (q2d_plane)
+  type :: cpu_t
+     logical :: on = .false.
+     integer :: team_size = 0          !< JSON "team_size" (0: automatic)
+     integer :: ordering = 3           !< JSON "ordering": "quads" (3, default), "nd" (1), "amd" (2)
+     logical :: g32 = .true.           !< JSON "factor_storage": "fp32" (G in fp32, default) or "fp64"
+     integer :: Pt = 1, G = 1, team = -1, tme = 0
+     type(MPI_Comm) :: tcomm, ccomm
+     type(plane_t) :: pl
+     integer :: nslot = 0, nm = 0
+     real(kind=dp), allocatable :: slam(:)
+     integer, allocatable :: smode(:,:)   !< (2, nslot): team-local mode index of each rhs (0: none)
+     integer, allocatable :: nmt(:)       !< modes per team
+     integer, allocatable :: own(:), ncolq(:)
+     integer :: nchunk = 0, cb0 = 0, q0 = 0, nqb = 0, nc = 0
+     real(kind=dp), allocatable :: xyb(:,:,:,:)
+     integer, allocatable :: qn(:,:)
+     integer :: nheld = 0, nrecv = 0
+     integer, allocatable :: gsend(:), sidx(:), rpos(:), hs_cnt(:), hs_dsp(:), hr_cnt(:), hr_dsp(:)
+     !> the ranks this rank sends to / receives from in the element <-> pencil
+     !! exchange (point to point, only nonzero counts)
+     integer, allocatable :: hs_nb(:), hr_nb(:)
+     type(MPI_Request), allocatable :: req(:)
+     integer, allocatable :: ms_cnt(:), ms_dsp(:), mr_cnt(:), mr_dsp(:)
+     real(kind=dp), allocatable :: Sp(:,:), X(:,:), Y(:,:), mp(:), Ysw(:,:,:), sb(:), rb(:)
+  end type cpu_t
 
   type, public, extends(pc_t) :: ext_pc_t
      type(coef_t), pointer :: coef => null()
@@ -116,6 +147,7 @@ module extruded
      real(kind=dp) :: t_solve = 0.0_dp, t_phase(5) = 0.0_dp   !< accumulated (logged every 50 solves)
      real(kind=dp) :: t_max = 0.0_dp
      integer :: ntimed = 0
+     type(cpu_t) :: cpu
    contains
      procedure, pass(this) :: init => ext_init
      procedure, pass(this) :: solve => ext_solve
@@ -211,10 +243,28 @@ contains
     type(coef_t), intent(in), target :: coef
     type(bc_list_t), intent(inout), target :: bclst
     type(json_file), intent(inout) :: json
+    character(len=:), allocatable :: cpath, cord
     call this%free()
     this%coef => coef
     this%bclst => bclst
     call json_get_or_default(json, 'verbose', this%verbose, .false.)
+    ! CPU backend: "teams" (scalable, default) or "replicated" (the first host path)
+    call json_get_or_default(json, 'cpu_path', cpath, 'teams')
+    call json_get_or_default(json, 'team_size', this%cpu%team_size, 0)
+    call json_get_or_default(json, 'ordering', cord, 'quads')
+    select case (trim(cord))
+    case ('nd')
+       this%cpu%ordering = 1
+    case ('amd')
+       this%cpu%ordering = 2
+    case default
+       this%cpu%ordering = 3
+    end select
+    ! CPU path: the factors' storage, "fp64" or "fp32" (the sweep's arithmetic
+    ! stays fp64; the device path always stores fp32)
+    call json_get_or_default(json, 'factor_storage', cord, 'fp32')
+    this%cpu%g32 = trim(cord) .ne. 'fp64'
+    this%cpu%on = NEKO_BCKND_DEVICE .eq. 0 .and. trim(cpath) .eq. 'teams'
     this%ready = .false.
   end subroutine ext_init
 
@@ -222,7 +272,13 @@ contains
     class(ext_pc_t), intent(inout) :: this
     if (.not. associated(this%coef)) call neko_error('extruded: preconditioner never initialized ' // &
          '(Neko develop >= 77243ce needed)')
-    if (.not. this%ready) call ext_setup(this)
+    if (.not. this%ready) then
+       if (this%cpu%on) then
+          call ext_setup_cpu(this)
+       else
+          call ext_setup(this)
+       end if
+    end if
   end subroutine ext_update
 
   ! ---------------------------------------------------------------------------
@@ -1281,7 +1337,11 @@ contains
     if (n .ne. this%n) call neko_error('extruded: solve with another size')
     this%nsolve = this%nsolve + 1
     t0 = MPI_Wtime()
-    if (this%dev) then
+    if (this%cpu%on) then
+       this%hr = r
+       call cpu_apply(this, this%hz, this%hr)
+       z = this%hz
+    else if (this%dev) then
        call device_sync()
        r_d = device_get_ptr(r)
        z_d = device_get_ptr(z)
@@ -1320,10 +1380,20 @@ contains
        this%t_solve = this%t_solve + MPI_Wtime() - t0
        this%t_max = max(this%t_max, MPI_Wtime() - t0)
     end if
-    if (mod(this%nsolve, 50) .eq. 0 .and. this%ntimed .gt. 0) then
-       write(log_buf, '(A,I0,A,F8.2,A,F8.2,A,5F7.2,A)') 'extruded: ', this%nsolve, ' solves, ', &
-            1.0e3_dp * this%t_solve / this%ntimed, ' ms per solve (max ', 1.0e3_dp * this%t_max, &
-            '; gather, exchange, z+exchange, sweep, back: ', 1.0e3_dp * this%t_phase / this%ntimed, ', rank 0)'
+    if ((mod(this%nsolve, 50) .eq. 0 .or. this%nsolve .eq. 10 .or. this%nsolve .eq. 20) .and. this%ntimed .gt. 0) then
+       if (this%cpu%on) then
+          write(log_buf, '(A,I0,A,F8.2,A,F8.2,A,4F8.2,A)') 'extruded (cpu): ', this%nsolve, ' solves, ', &
+               1.0e3_dp * this%t_solve / this%ntimed, ' ms per solve (max ', 1.0e3_dp * this%t_max, &
+               '; to pencils, z + to planes, sweep, back: ', 1.0e3_dp * this%t_phase([1, 2, 4, 5]) / this%ntimed, &
+               ', rank 0)'
+          call neko_log%message(log_buf)
+          write(log_buf, '(A,4F8.2,A)') 'extruded (cpu): sweep local fwd, dist fwd, dist bwd, local bwd ', &
+               1.0e3_dp * this%cpu%pl%tsw / this%nsolve, ' ms per solve (rank 0, incl. warm-up)'
+       else
+          write(log_buf, '(A,I0,A,F8.2,A,F8.2,A,5F7.2,A)') 'extruded: ', this%nsolve, ' solves, ', &
+               1.0e3_dp * this%t_solve / this%ntimed, ' ms per solve (max ', 1.0e3_dp * this%t_max, &
+               '; gather, exchange, z+exchange, sweep, back: ', 1.0e3_dp * this%t_phase / this%ntimed, ', rank 0)'
+       end if
        call neko_log%message(log_buf)
     end if
   end subroutine ext_solve
@@ -1844,6 +1914,1458 @@ contains
     this%ready = .false.
     if (allocated(this%slot)) deallocate(this%slot)
     call this%chol%free()
+    call cpu_free(this%cpu)
   end subroutine ext_free
+
+  !> release the CPU path's plane, communicators and arrays (the settings
+  !! from the JSON stay)
+  subroutine cpu_free(cp)
+    type(cpu_t), intent(inout) :: cp
+    type(cpu_t) :: fresh
+    integer :: ierr
+    if (cp%team .ge. 0) then
+       call cp%pl%free()
+       call MPI_Comm_free(cp%tcomm, ierr)
+       call MPI_Comm_free(cp%ccomm, ierr)
+    end if
+    fresh%on = cp%on; fresh%team_size = cp%team_size
+    fresh%ordering = cp%ordering; fresh%g32 = cp%g32
+    cp = fresh
+  end subroutine cpu_free
+
+  ! ===========================================================================
+  ! The scalable CPU path (CPU backend; logbook 2026-11-17): the ranks form G
+  ! teams of Pt ranks; team t factors and sweeps the mode groups t, t + G, ...
+  ! on a 2D plane distributed over the team (quasi2d's q2d_plane: subtree-to-
+  ! subcube, distributed fronts). The plane's dof ownership is the same in
+  ! every team; the z-pencils of owner q's columns are split into G chunks,
+  ! chunk t on rank (t, q), so the pencil <-> mode exchange runs inside the
+  ! column communicator of the ranks (., q). The 2D mesh is built on rank 0
+  ! from the bottom layer only; nothing of the size of the plane's matrix is
+  ! replicated.
+  ! ===========================================================================
+
+  subroutine ext_setup_cpu(this)
+    class(ext_pc_t), intent(inout), target :: this
+    type(coef_t), pointer :: coef
+    character(len=320) :: log_buf
+    integer :: lx, N, nelv, gnel, e, i, j, k, a, b, c, p, q, ierr, r, s, nv, ned, nq, nn, nzl, ez
+    integer :: ii, jj, l(4), cpt(2, 4), nbot, ng, nb, t, nloc, ncl, nrk, me, tsz, nteam, f, ib
+    real(kind=dp), allocatable :: xc(:,:,:), zr(:,:), zlev(:), zloc(:), fb(:,:,:,:), fball(:,:,:,:)
+    real(kind=dp), allocatable :: xyg(:,:,:,:), xyb(:,:,:,:), D(:,:), w(:), Kz(:,:), wz(:), vxy(:,:)
+    real(kind=dp), allocatable :: xf(:), yf(:), zf(:)
+    real(kind=dp) :: span, tol, dxy, dz, zmin, zmax, t0, h, zz, tolz, zr2(2), tf0
+    integer(kind=i8) :: hwm0, hck(6)
+    integer, allocatable :: eax(:), cnts(:), dsps(:), vid(:), qc(:,:), eid(:,:), node(:), zix(:), fid(:)
+    integer, allocatable :: isbot(:), gsz(:), gm(:,:), ia(:), ja(:), gl(:,:), lidx(:), qcnt(:), qdsp(:)
+    integer(kind=i8), allocatable :: qkey(:), vkey(:)
+    integer, allocatable :: qord(:), vord(:)
+    logical, allocatable :: dflag(:), d2(:)
+    logical :: periodic
+    integer :: nbad, ss, dd, uc, vc, ln
+    type(MPI_Comm) :: ncomm
+
+    t0 = MPI_Wtime(); hwm0 = peak_rss_kb(); hck = 0
+    coef => this%coef
+    associate(cp => this%cpu)
+    lx = coef%Xh%lx; N = lx - 1
+    nelv = coef%msh%nelv
+    gnel = coef%msh%glb_nelv
+    this%lx = lx
+    this%n = lx**3 * nelv
+    nrk = pe_size; me = pe_rank
+    this%P = nrk; this%me = me
+    allocate(xf(this%n), yf(this%n), zf(this%n))
+    xf = real(reshape(coef%dof%x%x, [this%n]), dp)
+    yf = real(reshape(coef%dof%y%x, [this%n]), dp)
+    zf = real(reshape(coef%dof%z%x, [this%n]), dp)
+    allocate(D(lx, lx), w(lx))
+    D = real(coef%Xh%dx, dp)
+    w = real(coef%Xh%wx, dp)
+    call ext_coefficients(this)
+
+    ! --- 1. extrusion axis, corners and z range of every element -----------
+    allocate(eax(nelv), xc(2, 4, nelv), zr(2, nelv))
+    span = 0.0_dp
+    if (nelv .gt. 0) span = max(maxval(xf) - minval(xf), maxval(yf) - minval(yf))
+    call MPI_Allreduce(MPI_IN_PLACE, span, 1, MPI_DOUBLE_PRECISION, MPI_MAX, NEKO_COMM, ierr)
+    tol = max(1.0e-7_dp * span, 4.0_dp * real(epsilon(1.0_rp), dp) * span)
+    cpt(:, 1) = [1, 1]; cpt(:, 2) = [lx, 1]; cpt(:, 3) = [lx, lx]; cpt(:, 4) = [1, lx]
+    nbad = 0
+    do e = 1, nelv
+       eax(e) = 0
+       do a = 1, 3
+          dxy = 0.0_dp; dz = 0.0_dp
+          do k = 1, lx
+             do j = 1, lx
+                do i = 1, lx - 1
+                   p = fpt(a, j, k, i, e); q = fpt(a, j, k, i + 1, e)
+                   dxy = max(dxy, abs(xf(p) - xf(q)) + abs(yf(p) - yf(q)))
+                   dz = max(dz, abs(zf(p) - zf(q)))
+                end do
+             end do
+          end do
+          if (dxy .lt. tol .and. dz .gt. tol) then
+             if (eax(e) .ne. 0) nbad = nbad + 1
+             eax(e) = a
+          end if
+       end do
+       if (eax(e) .eq. 0) then
+          nbad = nbad + 1
+          cycle
+       end if
+       do c = 1, 4
+          p = fpt(eax(e), cpt(1, c), cpt(2, c), 1, e)
+          xc(1, c, e) = xf(p); xc(2, c, e) = yf(p)
+       end do
+       zr(1, e) = zf(fpt(eax(e), 1, 1, 1, e))
+       zr(2, e) = zf(fpt(eax(e), 1, 1, lx, e))
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, nbad, 1, MPI_INTEGER, MPI_SUM, NEKO_COMM, ierr)
+    if (nbad .gt. 0) then
+       write(log_buf, '(A,I0,A)') 'extruded: ', nbad, ' elements without a unique extrusion axis along z'
+       call neko_error(trim(log_buf))
+    end if
+
+    ! --- 2. z levels: every rank's distinct levels, all-gathered -----------
+    zr2(1) = huge(1.0_dp); zr2(2) = huge(1.0_dp)
+    if (nelv .gt. 0) then
+       zr2(1) = minval(zr); zr2(2) = -maxval(zr)
+    end if
+    call MPI_Allreduce(MPI_IN_PLACE, zr2, 2, MPI_DOUBLE_PRECISION, MPI_MIN, NEKO_COMM, ierr)
+    zmin = zr2(1); zmax = -zr2(2)
+    tolz = max(1.0e-7_dp * (zmax - zmin), 64.0_dp * real(epsilon(1.0_rp), dp) * max(abs(zmin), abs(zmax)))
+    allocate(zloc(max(2 * nelv, 1)))
+    nloc = 0
+    if (nelv .gt. 0) then
+       zloc(1:2 * nelv) = reshape(zr, [2 * nelv])
+       call sort_unique_tol(zloc, 2 * nelv, tolz, nloc)
+    end if
+    allocate(cnts(0:nrk - 1), dsps(0:nrk - 1))
+    call MPI_Allgather(nloc, 1, MPI_INTEGER, cnts, 1, MPI_INTEGER, NEKO_COMM, ierr)
+    dsps(0) = 0
+    do r = 1, nrk - 1
+       dsps(r) = dsps(r - 1) + cnts(r - 1)
+    end do
+    allocate(zlev(max(sum(cnts), 1)))
+    call MPI_Allgatherv(zloc, nloc, MPI_DOUBLE_PRECISION, zlev, cnts, dsps, MPI_DOUBLE_PRECISION, &
+         NEKO_COMM, ierr)
+    call sort_unique_tol(zlev, sum(cnts), tolz, nzl)
+    ez = nzl - 1
+    periodic = z_periodic(coef, zmin, zmax, tolz)
+    this%nz = ez * N
+    if (.not. periodic) this%nz = this%nz + 1
+
+    ! --- 3. the bottom layer to rank 0: the 2D mesh -------------------------
+    allocate(isbot(nelv))
+    nbot = 0
+    do e = 1, nelv
+       isbot(e) = 0
+       if (locate(zlev, nzl, min(zr(1, e), zr(2, e))) .eq. 1) then
+          nbot = nbot + 1
+          isbot(e) = nbot
+       end if
+    end do
+    allocate(fb(2, lx, lx, max(nbot, 1)))
+    do e = 1, nelv
+       if (isbot(e) .eq. 0) cycle
+       do jj = 1, lx
+          do ii = 1, lx
+             p = fpt(eax(e), ii, jj, 1, e)
+             fb(1, ii, jj, isbot(e)) = xf(p); fb(2, ii, jj, isbot(e)) = yf(p)
+          end do
+       end do
+    end do
+    call MPI_Gather(nbot, 1, MPI_INTEGER, cnts, 1, MPI_INTEGER, 0, NEKO_COMM, ierr)
+    nq = 0
+    if (me .eq. 0) then
+       dsps(0) = 0
+       do r = 1, nrk - 1
+          dsps(r) = dsps(r - 1) + cnts(r - 1)
+       end do
+       nq = sum(cnts)
+    end if
+    call MPI_Bcast(nq, 1, MPI_INTEGER, 0, NEKO_COMM, ierr)
+    if (int(nq, i8) * ez .ne. int(gnel, i8)) then
+       write(log_buf, '(A,I0,A,I0,A,I0,A)') 'extruded: ', nq, ' bottom-layer elements x ', ez, &
+            ' layers differ from ', gnel, ' elements (not a full extrusion)'
+       call neko_error(trim(log_buf))
+    end if
+    allocate(fball(2, lx, lx, merge(nq, 1, me .eq. 0)))
+    call MPI_Gatherv(fb, 2 * lx * lx * nbot, MPI_DOUBLE_PRECISION, fball, 2 * lx * lx * cnts, &
+         2 * lx * lx * dsps, MPI_DOUBLE_PRECISION, 0, NEKO_COMM, ierr)
+    deallocate(fb)
+    if (me .eq. 0) then
+       block
+         real(kind=dp), allocatable :: xa(:,:)
+         integer :: lc(4)
+         allocate(xa(2, 4 * nq))
+         do q = 1, nq
+            do c = 1, 4
+               xa(:, 4 * (q - 1) + c) = fball(:, cpt(1, c), cpt(2, c), q)
+            end do
+         end do
+         call merge_points(xa, 4 * nq, tol, vid, nv)
+         allocate(vxy(2, nv), qc(4, nq))
+         do i = 1, 4 * nq
+            vxy(:, vid(i)) = xa(:, i)
+         end do
+         do q = 1, nq
+            qc(:, q) = vid(4 * (q - 1) + 1:4 * q)
+         end do
+         call quad_edges(qc, nq, eid, ned)
+         ! canonical GLL coordinates of every quad
+         allocate(xyg(2, lx, lx, nq))
+         do q = 1, nq
+            lc = qc(:, q)
+            call canon_frame(lc, ss, dd)
+            do jj = 1, lx
+               do ii = 1, lx
+                  call to_canon(ii, jj, lc, ss, dd, lx, uc, vc)
+                  xyg(:, uc, vc, q) = fball(:, ii, jj, q)
+               end do
+            end do
+         end do
+       end block
+    end if
+    deallocate(fball)
+    call MPI_Bcast(nv, 1, MPI_INTEGER, 0, NEKO_COMM, ierr)
+    call MPI_Bcast(ned, 1, MPI_INTEGER, 0, NEKO_COMM, ierr)
+    if (me .ne. 0) allocate(vxy(2, nv), qc(4, nq), eid(2, ned))
+    call MPI_Bcast(vxy, 2 * nv, MPI_DOUBLE_PRECISION, 0, NEKO_COMM, ierr)
+    call MPI_Bcast(qc, 4 * nq, MPI_INTEGER, 0, NEKO_COMM, ierr)
+    call MPI_Bcast(eid, 2 * ned, MPI_INTEGER, 0, NEKO_COMM, ierr)
+    nn = nv + ned * (N - 1) + nq * (N - 1)**2
+    if (nv .ge. 2097152) call neko_error('extruded: more than 2^21 vertices in the 2D mesh')
+    write(log_buf, '(A,I0,A,I0,A,I0,A,I0,A,L1,A,I0)') 'extruded (cpu): 2D mesh ', nq, ' quads, ', nv, &
+         ' vertices, ', nn, ' nodes at N = ', N, '; z periodic ', periodic, ', layers ', ez
+    call neko_log%message(log_buf)
+
+    ! --- 4. every local element: its quad and corner vertices ---------------
+    ! vertex lookup by cells of size 4 tol; quad lookup by the 3 smallest ids
+    allocate(vkey(nv), vord(nv), qkey(nq), qord(nq))
+    do i = 1, nv
+       vkey(i) = cellkey(vxy(1, i), vxy(2, i))
+       vord(i) = i
+    end do
+    call sort_key_index(vkey, vord, nv)
+    do q = 1, nq
+       l = qc(:, q)
+       call isort4(l)
+       qkey(q) = int(l(1), i8) * 4398046511104_i8 + int(l(2), i8) * 2097152_i8 + int(l(3), i8)
+       qord(q) = q
+    end do
+    call sort_key_index(qkey, qord, nq)
+    allocate(node(this%n), zix(this%n))
+    nbad = 0
+    do e = 1, nelv
+       do c = 1, 4
+          l(c) = find_vertex(xc(1, c, e), xc(2, c, e))
+       end do
+       if (any(l .eq. 0)) then
+          nbad = nbad + 1
+          cycle
+       end if
+       q = find_quad(l)
+       if (q .eq. 0) then
+          nbad = nbad + 1
+          cycle
+       end if
+       s = locate(zlev, nzl, min(zr(1, e), zr(2, e)))
+       do k = 1, lx
+          do jj = 1, lx
+             do ii = 1, lx
+                p = fpt(eax(e), ii, jj, k, e)
+                node(p) = node_of(ii, jj, l, q, lx, nv, ned, eid)
+                if (zr(1, e) .le. zr(2, e)) then
+                   zix(p) = (s - 1) * N + (k - 1)
+                else
+                   zix(p) = (s - 1) * N + (lx - k)
+                end if
+                if (periodic .and. zix(p) .eq. ez * N) zix(p) = 0
+             end do
+          end do
+       end do
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, nbad, 1, MPI_INTEGER, MPI_SUM, NEKO_COMM, ierr)
+    if (nbad .gt. 0) then
+       write(log_buf, '(A,I0,A)') 'extruded: ', nbad, ' elements do not match a bottom-layer quad'
+       call neko_error(trim(log_buf))
+    end if
+    deallocate(vkey, vord, qkey, qord, xc)
+
+    ! --- 5. Dirichlet nodes (independent of z), free numbering --------------
+    allocate(dflag(this%n), d2(nn))
+    dflag = .false.
+    do i = 1, this%bclst%size()
+       call mark_dirichlet(this%bclst%get(i), dflag, this%n)
+    end do
+    d2 = .false.
+    do p = 1, this%n
+       if (dflag(p)) d2(node(p)) = .true.
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, d2, nn, MPI_LOGICAL, MPI_LOR, NEKO_COMM, ierr)
+    nbad = 0
+    do p = 1, this%n
+       if (d2(node(p)) .neqv. dflag(p)) nbad = nbad + 1
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, nbad, 1, MPI_INTEGER, MPI_SUM, NEKO_COMM, ierr)
+    if (nbad .gt. 0) call neko_error('extruded: the Dirichlet set depends on z')
+    allocate(fid(nn))
+    this%nfree = 0
+    do i = 1, nn
+       fid(i) = 0
+       if (.not. d2(i)) then
+          this%nfree = this%nfree + 1
+          fid(i) = this%nfree
+       end if
+    end do
+    deallocate(dflag, d2)
+    if (this%nfree .eq. nn .and. this%h2 .eq. 0.0_dp) &
+         call neko_error('extruded: no Dirichlet node and h2 = 0 (singular): not supported yet')
+
+    ! --- 6. z eigenbasis and the mode groups ---------------------------------
+    allocate(Kz(this%nz, this%nz), wz(this%nz))
+    Kz = 0.0_dp; wz = 0.0_dp
+    do s = 1, ez
+       h = zlev(s + 1) - zlev(s)
+       do b = 1, lx
+          q = mod((s - 1) * N + b - 1, this%nz) + 1
+          wz(q) = wz(q) + 0.5_dp * h * w(b)
+          do a = 1, lx
+             p = mod((s - 1) * N + a - 1, this%nz) + 1
+             zz = 0.0_dp
+             do c = 1, lx
+                zz = zz + D(c, a) * w(c) * D(c, b)
+             end do
+             Kz(p, q) = Kz(p, q) + 2.0_dp / h * zz
+          end do
+       end do
+    end do
+    allocate(this%S(this%nz, this%nz), this%lam(this%nz))
+    call gen_eig(Kz, wz, this%nz, this%S, this%lam)
+    allocate(gsz(this%nz), gm(2, this%nz))
+    ng = 0
+    k = 1
+    do while (k .le. this%nz)
+       ng = ng + 1
+       gsz(ng) = 1; gm(:, ng) = [k, 0]
+       if (k .lt. this%nz) then
+          if (abs(this%lam(k + 1) - this%lam(k)) .le. max(1.0e-9_dp, 100.0_dp * real(epsilon(1.0_rp), dp)) * &
+               max(1.0_dp, abs(this%lam(k)))) then
+             gsz(ng) = 2; gm(2, ng) = k + 1
+          end if
+       end if
+       k = k + gsz(ng)
+    end do
+
+    ! --- 7. teams --------------------------------------------------------------
+    call choose_teams(nrk, ng, cp%team_size, tsz, nteam)
+    cp%Pt = tsz; cp%G = nteam
+    cp%team = -1; cp%tme = mod(me, tsz)
+    if (me .lt. nteam * tsz) cp%team = me / tsz
+    call MPI_Comm_split(NEKO_COMM, merge(cp%team, MPI_UNDEFINED, cp%team .ge. 0), me, cp%tcomm, ierr)
+    call MPI_Comm_split(NEKO_COMM, merge(cp%tme, MPI_UNDEFINED, cp%team .ge. 0), cp%team, cp%ccomm, ierr)
+    ! modes per team (groups round-robin), this team's slots
+    allocate(cp%nmt(0:nteam - 1))
+    cp%nmt = 0
+    do i = 1, ng
+       cp%nmt(mod(i - 1, nteam)) = cp%nmt(mod(i - 1, nteam)) + gsz(i)
+    end do
+    cp%nslot = 0; cp%nm = 0
+    if (cp%team .ge. 0) then
+       cp%nslot = (ng - cp%team + nteam - 1) / nteam
+       allocate(cp%slam(cp%nslot), cp%smode(2, cp%nslot))
+       cp%smode = 0
+       c = 0
+       do i = cp%team + 1, ng, nteam
+          c = c + 1
+          cp%slam(c) = this%lam(gm(1, i))
+          do j = 1, gsz(i)
+             cp%nm = cp%nm + 1
+             cp%smode(j, c) = cp%nm
+          end do
+       end do
+    end if
+    ! S's columns in the order of the teams' modes
+    allocate(cp%Sp(this%nz, this%nz))
+    c = 0
+    do t = 0, nteam - 1
+       do i = t + 1, ng, nteam
+          do j = 1, gsz(i)
+             c = c + 1
+             cp%Sp(:, c) = this%S(:, gm(j, i))
+          end do
+       end do
+    end do
+    write(log_buf, '(A,I0,A,I0,A,I0,A,I0,A,I0,A)') 'extruded (cpu): ', ng, ' mode groups, ', nteam, ' teams of ', &
+         tsz, ' ranks (', nrk - nteam * tsz, ' idle), ', this%nfree, ' free 2D nodes'
+    call neko_log%message(log_buf)
+
+    ! --- 8. the plane: pattern on rank 0, ordering and mapping in team 0 -----
+    hck(1) = peak_rss_kb()
+    if (me .eq. 0) then
+       call plane_pattern(qc, eid, nq, nv, ned, nn, lx, fid, this%nfree, ia, ja)
+       if (cp%ordering .eq. 3) then
+          block
+            integer, allocatable :: glq(:,:), uperm(:)
+            real(kind=dp), allocatable :: cen(:,:)
+            allocate(glq(lx * lx, nq), cen(2, nq))
+            do q = 1, nq
+               call quad_canon_nodes(qc(:, q), q, lx, nv, ned, eid, glq(:, q))
+               do a = 1, lx * lx
+                  glq(a, q) = fid(glq(a, q))
+               end do
+               cen(1, q) = sum(xyg(1, :, :, q)) / (lx * lx)
+               cen(2, q) = sum(xyg(2, :, :, q)) / (lx * lx)
+            end do
+            call quad_nd(nq, lx * lx, glq, cen, this%nfree, uperm)
+            call move_alloc(uperm, cp%pl%uperm)
+          end block
+       end if
+    else
+       allocate(ia(1), ja(1))
+    end if
+    tf0 = MPI_Wtime()
+    cp%pl%ordering = cp%ordering
+    cp%pl%g32 = cp%g32
+    if (cp%team .ge. 0) then
+       call cp%pl%setup(this%nfree, max(cp%nslot, 1), ia, ja, comm = cp%tcomm, ccomm = cp%ccomm, &
+            lead = cp%team .eq. 0)
+    end if
+    deallocate(ia, ja)
+    hck(2) = peak_rss_kb()
+    write(log_buf, '(A,F8.1,A,ES10.3,A)') 'extruded (cpu): plane ordering and mapping ', MPI_Wtime() - tf0, &
+         ' s, nnz(L) ', real(cp%pl%nnz_l, dp), ' (rank 0)'
+    call neko_log%message(log_buf)
+    ! ownership and local index of every free node, to every rank
+    allocate(cp%own(this%nfree), lidx(this%nfree))
+    if (me .eq. 0) then
+       cp%own = cp%pl%own_old
+       ! the local column numbering of every team rank: its columns in order
+       block
+         integer, allocatable :: rc(:), rd(:), allc(:)
+         allocate(rc(0:tsz - 1), rd(0:tsz - 1))
+         call MPI_Gather(cp%pl%ncol, 1, MPI_INTEGER, rc, 1, MPI_INTEGER, 0, cp%tcomm, ierr)
+         rd(0) = 0
+         do q = 1, tsz - 1
+            rd(q) = rd(q - 1) + rc(q - 1)
+         end do
+         allocate(allc(this%nfree))
+         call MPI_Gatherv(cp%pl%cold, cp%pl%ncol, MPI_INTEGER, allc, rc, rd, MPI_INTEGER, 0, cp%tcomm, ierr)
+         do q = 0, tsz - 1
+            do i = 1, rc(q)
+               lidx(allc(rd(q) + i)) = i
+            end do
+         end do
+       end block
+    else if (cp%team .eq. 0) then
+       block
+         integer :: dummy(1)
+         integer, allocatable :: rc(:), rd(:), allc(:)
+         allocate(rc(1), rd(1), allc(1))
+         call MPI_Gather(cp%pl%ncol, 1, MPI_INTEGER, rc, 1, MPI_INTEGER, 0, cp%tcomm, ierr)
+         call MPI_Gatherv(cp%pl%cold, cp%pl%ncol, MPI_INTEGER, allc, rc, rd, MPI_INTEGER, 0, cp%tcomm, ierr)
+       end block
+    end if
+    call MPI_Bcast(cp%own, this%nfree, MPI_INTEGER, 0, NEKO_COMM, ierr)
+    call MPI_Bcast(lidx, this%nfree, MPI_INTEGER, 0, NEKO_COMM, ierr)
+    allocate(cp%ncolq(0:tsz - 1))
+    cp%ncolq = 0
+    do f = 1, this%nfree
+       cp%ncolq(cp%own(f)) = cp%ncolq(cp%own(f)) + 1
+    end do
+    ! this rank's pencil chunk: rows cb(team)+1 .. cb(team+1) of owner tme's columns
+    cp%nchunk = 0; cp%cb0 = 0
+    if (cp%team .ge. 0) then
+       cp%cb0 = chunk_bound(cp%ncolq(cp%tme), cp%team, nteam)
+       cp%nchunk = chunk_bound(cp%ncolq(cp%tme), cp%team + 1, nteam) - cp%cb0
+    end if
+
+    ! --- 9. contributions: quad blocks to team 0, then down the columns -----
+    tf0 = MPI_Wtime()
+    if (cp%team .ge. 0) then
+       allocate(qcnt(0:tsz - 1), qdsp(0:tsz - 1))
+       do q = 0, tsz - 1
+          qdsp(q) = int((int(nq, i8) * q) / tsz)
+          qcnt(q) = int((int(nq, i8) * (q + 1)) / tsz) - qdsp(q)
+       end do
+       cp%q0 = qdsp(cp%tme); cp%nqb = qcnt(cp%tme)
+       allocate(cp%xyb(2, lx, lx, max(cp%nqb, 1)))
+       if (cp%team .eq. 0) then
+          if (me .ne. 0) allocate(xyg(1, 1, 1, 1))
+          call MPI_Scatterv(xyg, 2 * lx * lx * qcnt, 2 * lx * lx * qdsp, MPI_DOUBLE_PRECISION, cp%xyb, &
+               2 * lx * lx * cp%nqb, MPI_DOUBLE_PRECISION, 0, cp%tcomm, ierr)
+       end if
+       call MPI_Bcast(cp%xyb, 2 * lx * lx * max(cp%nqb, 1), MPI_DOUBLE_PRECISION, 0, cp%ccomm, ierr)
+       ! the free node of every point of the block's quads, the contribution
+       ! pattern (only the entries in the lower triangle of the eliminated matrix)
+       allocate(cp%qn(lx * lx, max(cp%nqb, 1)))
+       cp%nc = 0
+       do ib = 1, cp%nqb
+          call quad_canon_nodes(qc(:, cp%q0 + ib), cp%q0 + ib, lx, nv, ned, eid, cp%qn(:, ib))
+          do a = 1, lx * lx
+             cp%qn(a, ib) = fid(cp%qn(a, ib))
+          end do
+          do b = 1, lx * lx
+             if (cp%qn(b, ib) .eq. 0) cycle
+             do a = 1, lx * lx
+                if (cp%qn(a, ib) .eq. 0) cycle
+                if (cp%pl%lower(cp%qn(a, ib), cp%qn(b, ib))) cp%nc = cp%nc + 1
+             end do
+          end do
+       end do
+       block
+         integer, allocatable :: crow(:), ccol(:)
+         allocate(crow(max(cp%nc, 1)), ccol(max(cp%nc, 1)))
+         c = 0
+         do ib = 1, cp%nqb
+            do b = 1, lx * lx
+               if (cp%qn(b, ib) .eq. 0) cycle
+               do a = 1, lx * lx
+                  if (cp%qn(a, ib) .eq. 0) cycle
+                  if (.not. cp%pl%lower(cp%qn(a, ib), cp%qn(b, ib))) cycle
+                  c = c + 1
+                  crow(c) = cp%qn(a, ib); ccol(c) = cp%qn(b, ib)
+               end do
+            end do
+         end do
+         call cp%pl%contrib_setup(cp%nc, crow, ccol, 0)
+       end block
+       hck(3) = peak_rss_kb()
+       ! numeric factorization of every slot
+       block
+         real(kind=dp), allocatable :: cval(:), Ke(:,:), Bd(:)
+         allocate(cval(max(cp%nc, 1)), Ke(lx * lx, lx * lx), Bd(lx * lx))
+         do s = 1, cp%nslot
+            c = 0
+            do ib = 1, cp%nqb
+               call quad_matrices(cp%xyb(:, :, :, ib), D, w, lx, Ke, Bd)
+               do b = 1, lx * lx
+                  if (cp%qn(b, ib) .eq. 0) cycle
+                  do a = 1, lx * lx
+                     if (cp%qn(a, ib) .eq. 0) cycle
+                     if (.not. cp%pl%lower(cp%qn(a, ib), cp%qn(b, ib))) cycle
+                     c = c + 1
+                     cval(c) = this%h1 * Ke(a, b)
+                     if (a .eq. b) cval(c) = cval(c) + (this%h1 * cp%slam(s) + this%h2) * Bd(a)
+                  end do
+               end do
+            end do
+            call cp%pl%factor(s, cp%nc, cval, .false.)
+            if (s .eq. 1) hck(4) = peak_rss_kb()
+         end do
+       end block
+    end if
+    call MPI_Barrier(NEKO_COMM, ierr)
+    if (me .eq. 0) then
+       block
+         integer(kind=i8) :: gd, gl8
+         integer :: md, kd, nd8, ii8
+         gd = 0; gl8 = 0; md = 0; kd = 0; nd8 = 0
+         do ii8 = 1, cp%pl%nsup
+            if (cp%pl%sgs(ii8) .gt. 1) then
+               gd = gd + int(cp%pl%nown(ii8), i8) * cp%pl%sk(ii8)
+               md = max(md, cp%pl%sm(ii8)); kd = max(kd, cp%pl%sk(ii8)); nd8 = nd8 + 1
+            else
+               gl8 = gl8 + int(cp%pl%sm(ii8), i8) * cp%pl%sk(ii8)
+            end if
+         end do
+         write(log_buf, '(A,ES10.3,A,ES10.3,A,I0,A,I0,A,I0)') 'extruded (cpu): rank 0 G entries local ', &
+              real(gl8, dp), ', distributed ', real(gd, dp), ' in ', nd8, ' fronts; largest front m ', md, ' k ', kd
+         call neko_log%message(log_buf)
+       end block
+    end if
+    write(log_buf, '(A,F8.1,A,I0,A,ES10.3,A,ES10.3,A)') 'extruded (cpu): factors ', MPI_Wtime() - tf0, &
+         ' s; G entries per rank (team 0) max ', cp%pl%ld_max, ' mean ', real(cp%pl%ld_mean, dp), &
+         ', max ', real(cp%pl%nd_max, dp), ' distributed fronts'
+    call neko_log%message(log_buf)
+    if (cp%g32) call neko_log%message('extruded (cpu): factors stored in fp32')
+
+    hck(5) = peak_rss_kb()
+    ! --- 10. exchanges -----------------------------------------------------------
+    call layout_exchange_cpu(this, node, zix, fid, lidx)
+    deallocate(lidx)
+    block
+      integer :: nbx(2), nbs(2)
+      nbx = [size(cp%hs_nb), size(cp%hr_nb)]; nbs = nbx
+      call MPI_Allreduce(MPI_IN_PLACE, nbx, 2, MPI_INTEGER, MPI_MAX, NEKO_COMM, ierr)
+      call MPI_Allreduce(MPI_IN_PLACE, nbs, 2, MPI_INTEGER, MPI_SUM, NEKO_COMM, ierr)
+      write(log_buf, '(A,I0,A,I0,A,F7.1,A)') 'extruded (cpu): element <-> pencil exchange partners per rank: max ', &
+           nbx(1), ' send, ', nbx(2), ' receive; mean ', real(nbs(1), dp) / nrk, ' (point to point)'
+      call neko_log%message(log_buf)
+    end block
+    allocate(cp%ms_cnt(0:nteam - 1), cp%ms_dsp(0:nteam - 1), cp%mr_cnt(0:nteam - 1), cp%mr_dsp(0:nteam - 1))
+    cp%ms_cnt = 0; cp%ms_dsp = 0; cp%mr_cnt = 0; cp%mr_dsp = 0
+    if (cp%team .ge. 0) then
+       c = 0
+       do t = 0, nteam - 1
+          cp%ms_cnt(t) = cp%nmt(t) * cp%nchunk
+          cp%ms_dsp(t) = c
+          c = c + cp%ms_cnt(t)
+       end do
+       c = 0
+       do t = 0, nteam - 1
+          cp%mr_cnt(t) = cp%nm * (chunk_bound(cp%ncolq(cp%tme), t + 1, nteam) - chunk_bound(cp%ncolq(cp%tme), t, nteam))
+          cp%mr_dsp(t) = c
+          c = c + cp%mr_cnt(t)
+       end do
+       allocate(cp%mp(max(c, 1)))
+       allocate(cp%Ysw(max(cp%pl%ncol + cp%pl%next, 1), 2, max(cp%nslot, 1)))
+    end if
+    allocate(cp%X(max(cp%nchunk, 1), this%nz), cp%Y(max(cp%nchunk, 1), this%nz))
+    allocate(this%hr(this%n), this%hz(this%n))
+    this%t_setup = MPI_Wtime() - t0
+    write(log_buf, '(A,F8.1,A)') 'extruded (cpu): setup ', this%t_setup, ' s'
+    call neko_log%message(log_buf)
+    block
+      integer(kind=i8) :: hwm(4), hck0(6)
+      ! rank 0; the other ranks: max, sum, sum before this setup
+      hwm(1) = peak_rss_kb(); hwm(2) = hwm(1); hwm(3) = hwm(1); hwm(4) = hwm0
+      if (me .eq. 0) hwm(2:4) = 0
+      call MPI_Allreduce(MPI_IN_PLACE, hwm(2), 1, MPI_INTEGER8, MPI_MAX, NEKO_COMM, ierr)
+      call MPI_Allreduce(MPI_IN_PLACE, hwm(3:4), 2, MPI_INTEGER8, MPI_SUM, NEKO_COMM, ierr)
+      do i = 2, 5
+         if (hck(i) .eq. 0) hck(i) = hck(i - 1)
+      end do
+      hck(6) = hwm(1)
+      hck0 = hck
+      if (me .eq. 0) hck = 0
+      call MPI_Allreduce(MPI_IN_PLACE, hck, 6, MPI_INTEGER8, MPI_SUM, NEKO_COMM, ierr)
+      ! (the log only where rank 0 could read its /proc; the collectives above
+      ! are on every rank regardless)
+      if (hwm(1) .gt. 0) then
+         write(log_buf, '(A,F7.2,A,F7.2,A,F7.2,A,F7.2,A,F7.2,A)') 'extruded (cpu): peak memory (VmHWM) rank 0 ', &
+              real(hwm0, dp) / 1048576.0_dp, ' -> ', real(hwm(1), dp) / 1048576.0_dp, &
+              ' GB; other ranks mean ', real(hwm(4), dp) / 1048576.0_dp / max(nrk - 1, 1), ' -> ', &
+              real(hwm(3), dp) / 1048576.0_dp / max(nrk - 1, 1), ', max ', real(hwm(2), dp) / 1048576.0_dp, &
+              ' GB (before -> after this setup)'
+         call neko_log%message(log_buf)
+         write(log_buf, '(A,6F7.2,A)') 'extruded (cpu): peak memory of rank 0 after: teams, plane setup, '// &
+              'contributions, factor 1, factors, exchanges ', real(hck0, dp) / 1048576.0_dp, ' GB'
+         call neko_log%message(log_buf)
+         write(log_buf, '(A,6F7.2,A)') 'extruded (cpu): peak memory, mean of the other ranks:                    ', &
+              real(hck, dp) / 1048576.0_dp / max(nrk - 1, 1), ' GB'
+         call neko_log%message(log_buf)
+      end if
+    end block
+    this%ready = .true.
+    end associate
+
+  contains
+
+    !> local point of face (u, v) and extrusion index tt of element el
+    integer function fpt(ax, u, v, tt, el)
+      integer, intent(in) :: ax, u, v, tt, el
+      integer :: idx(3)
+      select case (ax)
+      case (1)
+         idx = [tt, u, v]
+      case (2)
+         idx = [u, tt, v]
+      case default
+         idx = [u, v, tt]
+      end select
+      fpt = idx(1) + lx * ((idx(2) - 1) + lx * ((idx(3) - 1) + lx * (el - 1)))
+    end function fpt
+
+    integer(kind=i8) function cellkey(xx, yy)
+      real(kind=dp), intent(in) :: xx, yy
+      cellkey = int(floor(xx / (4.0_dp * tol)), i8) * 4294967296_i8 + int(floor(yy / (4.0_dp * tol)), i8)
+    end function cellkey
+
+    !> the vertex within tol of (xx, yy) (0: none)
+    integer function find_vertex(xx, yy)
+      real(kind=dp), intent(in) :: xx, yy
+      integer :: dxc, dyc, lo, hi, mid, v
+      integer(kind=i8) :: kk, cx, cy
+      find_vertex = 0
+      cx = int(floor(xx / (4.0_dp * tol)), i8); cy = int(floor(yy / (4.0_dp * tol)), i8)
+      do dxc = -1, 1
+         do dyc = -1, 1
+            kk = (cx + dxc) * 4294967296_i8 + (cy + dyc)
+            lo = 1; hi = nv
+            do while (lo .lt. hi)
+               mid = (lo + hi) / 2
+               if (vkey(vord(mid)) .lt. kk) then
+                  lo = mid + 1
+               else
+                  hi = mid
+               end if
+            end do
+            mid = lo
+            do while (mid .le. nv)
+               v = vord(mid)
+               if (vkey(v) .ne. kk) exit
+               if (abs(vxy(1, v) - xx) .le. tol .and. abs(vxy(2, v) - yy) .le. tol) then
+                  find_vertex = v
+                  return
+               end if
+               mid = mid + 1
+            end do
+         end do
+      end do
+    end function find_vertex
+
+    integer function find_quad(lv)
+      integer, intent(in) :: lv(4)
+      integer :: ls(4), lo, hi, mid
+      integer(kind=i8) :: kk
+      ls = lv
+      call isort4(ls)
+      kk = int(ls(1), i8) * 4398046511104_i8 + int(ls(2), i8) * 2097152_i8 + int(ls(3), i8)
+      find_quad = 0
+      lo = 1; hi = nq
+      do while (lo .le. hi)
+         mid = (lo + hi) / 2
+         if (qkey(qord(mid)) .lt. kk) then
+            lo = mid + 1
+         else if (qkey(qord(mid)) .gt. kk) then
+            hi = mid - 1
+         else
+            find_quad = qord(mid)
+            return
+         end if
+      end do
+    end function find_quad
+
+  end subroutine ext_setup_cpu
+
+  !> team size Pt and number of teams G for P ranks and ng mode groups: the
+  !! smallest ceil(ng / G) / Pt (1 + 0.15 log2 Pt), or the size asked for
+  subroutine choose_teams(P, ng, want, Pt, G)
+    integer, intent(in) :: P, ng, want
+    integer, intent(out) :: Pt, G
+    integer :: t, gg
+    real(kind=dp) :: c, best
+    if (want .gt. 0) then
+       Pt = min(want, P)
+       G = max(1, min(P / Pt, ng))
+       return
+    end if
+    best = huge(1.0_dp)
+    Pt = 1; G = min(P, ng)
+    do t = 1, P
+       gg = min(P / t, ng)
+       if (gg .lt. 1) exit
+       c = real((ng + gg - 1) / gg, dp) / t * (1.0_dp + 0.15_dp * log(real(t, dp)) / log(2.0_dp))
+       if (c .lt. best * (1.0_dp - 1.0e-12_dp)) then
+          best = c; Pt = t; G = gg
+       end if
+    end do
+  end subroutine choose_teams
+
+  !> first column (0-based) of chunk t of nc columns split into G chunks
+  pure integer function chunk_bound(nc, t, G)
+    integer, intent(in) :: nc, t, G
+    chunk_bound = int((int(nc, i8) * t) / G)
+  end function chunk_bound
+
+  !> chunk containing local column l (1-based) of nc columns in G chunks
+  pure integer function chunk_of(l, nc, G)
+    integer, intent(in) :: l, nc, G
+    integer :: t
+    t = int((int(l - 1, i8) * G) / max(nc, 1))
+    do while (t .lt. G - 1 .and. l .gt. chunk_bound(nc, t + 1, G))
+       t = t + 1
+    end do
+    do while (t .gt. 0 .and. l .le. chunk_bound(nc, t, G))
+       t = t - 1
+    end do
+    chunk_of = t
+  end function chunk_of
+
+  !> element layout <-> pencils (CPU path): every rank sends each (free node,
+  !! z) it holds once to the rank holding its pencil chunk
+  subroutine layout_exchange_cpu(this, node, zix, fid, lidx)
+    class(ext_pc_t), intent(inout), target :: this
+    integer, intent(in) :: node(:), zix(:), fid(:), lidx(:)
+    integer(kind=i8), allocatable :: key(:), ukey(:), rkey(:)
+    integer, allocatable :: idx(:), owner(:), sc(:), sd(:), rc(:), rd(:), fill(:), neworder(:), gs2(:)
+    integer(kind=i8), allocatable :: uk2(:)
+    integer :: p, n, nu, i, r, ierr, f, np, q, t, l
+    integer(kind=i8) :: nf8
+    associate(cp => this%cpu)
+    n = this%n; np = pe_size
+    nf8 = int(this%nfree, i8)
+    allocate(key(max(n, 1)), idx(max(n, 1)))
+    do p = 1, n
+       f = fid(node(p))
+       if (f .eq. 0) then
+          key(p) = huge(1_i8)
+       else
+          key(p) = int(zix(p), i8) * nf8 + (f - 1)
+       end if
+       idx(p) = p
+    end do
+    call sort_key_index(key, idx, n)
+    allocate(cp%sidx(max(n, 1)), ukey(max(n, 1)), cp%gsend(max(n, 1)))
+    cp%sidx = 0
+    nu = 0
+    do i = 1, n
+       p = idx(i)
+       if (key(p) .eq. huge(1_i8)) cycle
+       if (nu .eq. 0) then
+          nu = 1; ukey(1) = key(p); cp%gsend(1) = p
+       else if (key(p) .ne. ukey(nu)) then
+          nu = nu + 1; ukey(nu) = key(p); cp%gsend(nu) = p
+       end if
+       cp%sidx(p) = nu
+    end do
+    cp%nheld = nu
+    allocate(owner(max(nu, 1)), sc(0:np - 1), sd(0:np - 1), rc(0:np - 1), rd(0:np - 1), fill(0:np - 1))
+    sc = 0
+    do i = 1, nu
+       f = int(mod(ukey(i), nf8)) + 1
+       q = cp%own(f); l = lidx(f)
+       t = chunk_of(l, cp%ncolq(q), cp%G)
+       owner(i) = t * cp%Pt + q
+       ! the key sent: position in the destination's pencil chunk (row, z)
+       ukey(i) = int(l - chunk_bound(cp%ncolq(q), t, cp%G), i8) + &
+            int(chunk_bound(cp%ncolq(q), t + 1, cp%G) - chunk_bound(cp%ncolq(q), t, cp%G), i8) * (ukey(i) / nf8)
+       sc(owner(i)) = sc(owner(i)) + 1
+    end do
+    sd(0) = 0
+    do r = 1, np - 1
+       sd(r) = sd(r - 1) + sc(r - 1)
+    end do
+    allocate(neworder(max(nu, 1)), gs2(max(nu, 1)), uk2(max(nu, 1)))
+    fill = 0
+    do i = 1, nu
+       neworder(i) = sd(owner(i)) + fill(owner(i)) + 1
+       fill(owner(i)) = fill(owner(i)) + 1
+    end do
+    do i = 1, nu
+       uk2(neworder(i)) = ukey(i)
+       gs2(neworder(i)) = cp%gsend(i)
+    end do
+    ukey(1:nu) = uk2(1:nu)
+    cp%gsend(1:nu) = gs2(1:nu)
+    do p = 1, n
+       if (cp%sidx(p) .gt. 0) cp%sidx(p) = neworder(cp%sidx(p))
+    end do
+    call MPI_Alltoall(sc, 1, MPI_INTEGER, rc, 1, MPI_INTEGER, NEKO_COMM, ierr)
+    rd(0) = 0
+    do r = 1, np - 1
+       rd(r) = rd(r - 1) + rc(r - 1)
+    end do
+    cp%nrecv = rd(np - 1) + rc(np - 1)
+    allocate(rkey(max(cp%nrecv, 1)))
+    call MPI_Alltoallv(ukey, sc, sd, MPI_INTEGER8, rkey, rc, rd, MPI_INTEGER8, NEKO_COMM, ierr)
+    allocate(cp%rpos(max(cp%nrecv, 1)))
+    do i = 1, cp%nrecv
+       cp%rpos(i) = int(rkey(i))
+    end do
+    cp%hs_nb = pack([(r, r = 0, np - 1)], sc .gt. 0)
+    cp%hr_nb = pack([(r, r = 0, np - 1)], rc .gt. 0)
+    allocate(cp%req(max(size(cp%hs_nb) + size(cp%hr_nb), 1)))
+    call move_alloc(sc, cp%hs_cnt); call move_alloc(sd, cp%hs_dsp)
+    call move_alloc(rc, cp%hr_cnt); call move_alloc(rd, cp%hr_dsp)
+    allocate(cp%sb(max(cp%nheld, 1)), cp%rb(max(cp%nrecv, 1)))
+    end associate
+  end subroutine layout_exchange_cpu
+
+  !> peak resident memory of this process in kB (Linux /proc; 0 if unknown)
+  function peak_rss_kb() result(kb)
+    integer(kind=i8) :: kb
+    character(len=256) :: line
+    integer :: u, ios
+    kb = 0
+    open(newunit = u, file = '/proc/self/status', action = 'read', status = 'old', iostat = ios)
+    if (ios .ne. 0) return
+    do
+       read(u, '(A)', iostat = ios) line
+       if (ios .ne. 0) exit
+       if (line(1:6) .eq. 'VmHWM:') then
+          read(line(7:), *, iostat = ios) kb
+          exit
+       end if
+    end do
+    close(u)
+  end function peak_rss_kb
+
+  !> the element <-> pencil exchange: point to point with the ranks of
+  !! nonzero counts only (an all-to-all over all ranks costs O(P) per rank)
+  subroutine p2p_exchange(req, sbuf, scnt, sdsp, snb, rbuf, rcnt, rdsp, rnb)
+    type(MPI_Request), intent(inout) :: req(:)
+    real(kind=dp), intent(in), asynchronous :: sbuf(*)
+    real(kind=dp), intent(inout), asynchronous :: rbuf(*)
+    integer, intent(in) :: scnt(0:), sdsp(0:), snb(:), rcnt(0:), rdsp(0:), rnb(:)
+    integer :: i, r, nq, ierr
+    nq = 0
+    do i = 1, size(rnb)
+       r = rnb(i); nq = nq + 1
+       call MPI_Irecv(rbuf(rdsp(r) + 1), rcnt(r), MPI_DOUBLE_PRECISION, r, 4711, NEKO_COMM, req(nq), ierr)
+    end do
+    do i = 1, size(snb)
+       r = snb(i); nq = nq + 1
+       call MPI_Isend(sbuf(sdsp(r) + 1), scnt(r), MPI_DOUBLE_PRECISION, r, 4711, NEKO_COMM, req(nq), ierr)
+    end do
+    call MPI_Waitall(nq, req, MPI_STATUSES_IGNORE, ierr)
+  end subroutine p2p_exchange
+
+  !> z = H^{-1} r on the CPU path
+  subroutine cpu_apply(this, z, r)
+    class(ext_pc_t), intent(inout), target :: this
+    real(kind=rp), intent(out) :: z(:)
+    real(kind=rp), intent(in) :: r(:)
+    integer :: i, ierr, nz, s, c, m, t, j, ld, nck, cb
+    integer, allocatable :: modes(:)
+    real(kind=dp) :: t0, t1
+    associate(cp => this%cpu)
+    nz = this%nz
+    t0 = MPI_Wtime()
+    do i = 1, cp%nheld
+       cp%sb(i) = real(r(cp%gsend(i)), dp)
+    end do
+    call p2p_exchange(cp%req, cp%sb, cp%hs_cnt, cp%hs_dsp, cp%hs_nb, cp%rb, cp%hr_cnt, cp%hr_dsp, cp%hr_nb)
+    cp%X = 0.0_dp
+    do i = 1, cp%nrecv
+       cp%X(mod(cp%rpos(i) - 1, max(cp%nchunk, 1)) + 1, (cp%rpos(i) - 1) / max(cp%nchunk, 1) + 1) = cp%rb(i)
+    end do
+    t1 = MPI_Wtime(); this%t_phase(1) = this%t_phase(1) + t1 - t0; t0 = t1
+    if (cp%team .ge. 0) then
+       if (cp%nchunk .gt. 0) call dgemm('N', 'N', cp%nchunk, nz, nz, 1.0_dp, cp%X, cp%nchunk, cp%Sp, nz, &
+            0.0_dp, cp%Y, cp%nchunk)
+       call MPI_Alltoallv(cp%Y, cp%ms_cnt, cp%ms_dsp, MPI_DOUBLE_PRECISION, cp%mp, cp%mr_cnt, cp%mr_dsp, &
+            MPI_DOUBLE_PRECISION, cp%ccomm, ierr)
+       t1 = MPI_Wtime(); this%t_phase(2) = this%t_phase(2) + t1 - t0; t0 = t1
+       ld = size(cp%Ysw, 1)
+       cp%Ysw = 0.0_dp
+       do t = 0, cp%G - 1
+          cb = chunk_bound(cp%ncolq(cp%tme), t, cp%G)
+          nck = chunk_bound(cp%ncolq(cp%tme), t + 1, cp%G) - cb
+          do s = 1, cp%nslot
+             do c = 1, 2
+                m = cp%smode(c, s)
+                if (m .eq. 0) cycle
+                do j = 1, nck
+                   cp%Ysw(cb + j, c, s) = cp%mp(cp%mr_dsp(t) + (m - 1) * nck + j)
+                end do
+             end do
+          end do
+       end do
+       allocate(modes(max(cp%nslot, 1)))
+       do s = 1, cp%nslot
+          modes(s) = s
+       end do
+       call cp%pl%sweep(cp%nslot, modes, 2, ld, cp%Ysw)
+       t1 = MPI_Wtime(); this%t_phase(4) = this%t_phase(4) + t1 - t0; t0 = t1
+       do t = 0, cp%G - 1
+          cb = chunk_bound(cp%ncolq(cp%tme), t, cp%G)
+          nck = chunk_bound(cp%ncolq(cp%tme), t + 1, cp%G) - cb
+          do s = 1, cp%nslot
+             do c = 1, 2
+                m = cp%smode(c, s)
+                if (m .eq. 0) cycle
+                do j = 1, nck
+                   cp%mp(cp%mr_dsp(t) + (m - 1) * nck + j) = cp%Ysw(cb + j, c, s)
+                end do
+             end do
+          end do
+       end do
+       call MPI_Alltoallv(cp%mp, cp%mr_cnt, cp%mr_dsp, MPI_DOUBLE_PRECISION, cp%Y, cp%ms_cnt, cp%ms_dsp, &
+            MPI_DOUBLE_PRECISION, cp%ccomm, ierr)
+       if (cp%nchunk .gt. 0) call dgemm('N', 'T', cp%nchunk, nz, nz, 1.0_dp, cp%Y, cp%nchunk, cp%Sp, nz, &
+            0.0_dp, cp%X, cp%nchunk)
+    end if
+    do i = 1, cp%nrecv
+       cp%rb(i) = cp%X(mod(cp%rpos(i) - 1, max(cp%nchunk, 1)) + 1, (cp%rpos(i) - 1) / max(cp%nchunk, 1) + 1)
+    end do
+    call p2p_exchange(cp%req, cp%rb, cp%hr_cnt, cp%hr_dsp, cp%hr_nb, cp%sb, cp%hs_cnt, cp%hs_dsp, cp%hs_nb)
+    do i = 1, size(z)
+       if (cp%sidx(i) .gt. 0) then
+          z(i) = real(cp%sb(cp%sidx(i)), rp)
+       else
+          z(i) = 0.0_rp
+       end if
+    end do
+    t1 = MPI_Wtime(); this%t_phase(5) = this%t_phase(5) + t1 - t0
+    end associate
+  end subroutine cpu_apply
+
+  ! --- module-level helpers of the 2D numbering (shared with the CPU path) ---
+
+  !> canonical frame of a quad with corners lc: start at the smallest id,
+  !! towards its smaller neighbour
+  subroutine canon_frame(lc, ssc, dd)
+    integer, intent(in) :: lc(4)
+    integer, intent(out) :: ssc, dd
+    ssc = minloc(lc, 1)
+    if (lc(mod(ssc, 4) + 1) .lt. lc(mod(ssc + 2, 4) + 1)) then
+       dd = 1
+    else
+       dd = -1
+    end if
+  end subroutine canon_frame
+
+  subroutine to_canon(u, v, lc, ssc, dd, lx, uc, vc)
+    integer, intent(in) :: u, v, lc(4), ssc, dd, lx
+    integer, intent(out) :: uc, vc
+    integer :: c0(2), c1(2), c2(2), du(2), dv(2), cc(2, 4)
+    cc(:, 1) = [1, 1]; cc(:, 2) = [lx, 1]; cc(:, 3) = [lx, lx]; cc(:, 4) = [1, lx]
+    c0 = cc(:, ssc)
+    c1 = cc(:, modulo(ssc - 1 + dd, 4) + 1)
+    c2 = cc(:, modulo(ssc - 1 - dd, 4) + 1)
+    du = (c1 - c0) / (lx - 1)
+    dv = (c2 - c0) / (lx - 1)
+    uc = 1 + (u - c0(1)) * du(1) + (v - c0(2)) * du(2)
+    vc = 1 + (u - c0(1)) * dv(1) + (v - c0(2)) * dv(2)
+  end subroutine to_canon
+
+  integer function edge_find(eid, ned, va, vb)
+    integer, intent(in) :: eid(:,:), ned, va, vb
+    integer :: lo, hi, mid
+    lo = 1; hi = ned
+    edge_find = 0
+    do while (lo .le. hi)
+       mid = (lo + hi) / 2
+       if (eid(1, mid) .lt. va .or. (eid(1, mid) .eq. va .and. eid(2, mid) .lt. vb)) then
+          lo = mid + 1
+       else if (eid(1, mid) .eq. va .and. eid(2, mid) .eq. vb) then
+          edge_find = mid
+          return
+       else
+          hi = mid - 1
+       end if
+    end do
+    call neko_error('extruded: edge not found')
+  end function edge_find
+
+  !> 2D node of face point (u, v) of an element with corner vertices lc (in
+  !! its face order) belonging to quad qq
+  integer function node_of(u, v, lc, qq, lx, nv, ned, eid)
+    integer, intent(in) :: u, v, lc(4), qq, lx, nv, ned, eid(:,:)
+    integer :: N, ec, tpos, ssc, dd, uc, vc, va, vb
+    N = lx - 1
+    if ((u .eq. 1 .or. u .eq. lx) .and. (v .eq. 1 .or. v .eq. lx)) then
+       if (u .eq. 1 .and. v .eq. 1) node_of = lc(1)
+       if (u .eq. lx .and. v .eq. 1) node_of = lc(2)
+       if (u .eq. lx .and. v .eq. lx) node_of = lc(3)
+       if (u .eq. 1 .and. v .eq. lx) node_of = lc(4)
+       return
+    end if
+    if (v .eq. 1 .or. v .eq. lx .or. u .eq. 1 .or. u .eq. lx) then
+       if (v .eq. 1) then
+          va = lc(1); vb = lc(2); tpos = u - 1
+       else if (u .eq. lx) then
+          va = lc(2); vb = lc(3); tpos = v - 1
+       else if (v .eq. lx) then
+          va = lc(4); vb = lc(3); tpos = u - 1
+       else
+          va = lc(1); vb = lc(4); tpos = v - 1
+       end if
+       ec = edge_find(eid, ned, min(va, vb), max(va, vb))
+       if (va .gt. vb) tpos = N - tpos
+       node_of = nv + (ec - 1) * (N - 1) + tpos
+       return
+    end if
+    call canon_frame(lc, ssc, dd)
+    call to_canon(u, v, lc, ssc, dd, lx, uc, vc)
+    node_of = nv + ned * (N - 1) + (qq - 1) * (N - 1)**2 + (uc - 1) + (vc - 2) * (N - 1)
+  end function node_of
+
+  !> the 2D nodes of quad qq at its canonical (i, j), i fastest
+  subroutine quad_canon_nodes(qcq, qq, lx, nv, ned, eid, lst)
+    integer, intent(in) :: qcq(4), qq, lx, nv, ned, eid(:,:)
+    integer, intent(out) :: lst(:)
+    integer :: lc(4), c, ii, jj, ssc, dd
+    call canon_frame(qcq, ssc, dd)
+    do c = 1, 4
+       lc(c) = qcq(modulo(ssc - 1 + dd * (c - 1), 4) + 1)
+    end do
+    ! in the canonical frame the corner order is lc itself
+    do jj = 1, lx
+       do ii = 1, lx
+          lst(ii + lx * (jj - 1)) = node_of(ii, jj, lc, qq, lx, nv, ned, eid)
+       end do
+    end do
+  end subroutine quad_canon_nodes
+
+  !> 2D stiffness (full) and lumped mass of a quad from its canonical GLL coordinates
+  subroutine quad_matrices(xy, D, w, lx, Ke, Bd)
+    integer, intent(in) :: lx
+    real(kind=dp), intent(in) :: xy(2, lx, lx), D(lx, lx), w(lx)
+    real(kind=dp), intent(out) :: Ke(lx * lx, lx * lx), Bd(lx * lx)
+    real(kind=dp) :: xr, xs, yr, ys, jac, g11(lx, lx), g12(lx, lx), g22(lx, lx)
+    real(kind=dp) :: ur(lx, lx), us(lx, lx), fr(lx, lx), fs(lx, lx)
+    integer :: i, j, b, i2, j2
+    do j = 1, lx
+       do i = 1, lx
+          xr = dot_product(D(i, :), xy(1, :, j))
+          yr = dot_product(D(i, :), xy(2, :, j))
+          xs = dot_product(D(j, :), xy(1, i, :))
+          ys = dot_product(D(j, :), xy(2, i, :))
+          jac = abs(xr * ys - xs * yr)
+          g11(i, j) = w(i) * w(j) * (xs**2 + ys**2) / jac
+          g12(i, j) = -w(i) * w(j) * (xr * xs + yr * ys) / jac
+          g22(i, j) = w(i) * w(j) * (xr**2 + yr**2) / jac
+          Bd(i + lx * (j - 1)) = w(i) * w(j) * jac
+       end do
+    end do
+    do b = 1, lx * lx
+       ur = 0.0_dp; us = 0.0_dp
+       i = mod(b - 1, lx) + 1; j = (b - 1) / lx + 1
+       ur(:, j) = D(:, i)
+       us(i, :) = D(:, j)
+       fr = g11 * ur + g12 * us
+       fs = g12 * ur + g22 * us
+       do j2 = 1, lx
+          do i2 = 1, lx
+             Ke(i2 + lx * (j2 - 1), b) = dot_product(D(:, i2), fr(:, j2)) + dot_product(D(:, j2), fs(i2, :))
+          end do
+       end do
+    end do
+  end subroutine quad_matrices
+
+
+  !> Nested dissection of the plane by its quads (rank 0): recursive
+  !! bisection of the quad graph (quads sharing a free node) by breadth-first
+  !! level sets from a pseudo-peripheral quad and from the far end of its
+  !! search, cut at the level boundary with the smallest separator relative
+  !! to the balance (window_cut); the separator of a split is the set of free nodes shared by
+  !! quads of both halves (one node thick, unlike level sets of the node
+  !! graph, which are an element thick), numbered after both halves; a single
+  !! quad numbers its remaining nodes. perm(new) = free node. (cen: unused,
+  !! kept for a geometric variant)
+  subroutine quad_nd(nq, nl, gl, cen, nf, perm)
+    integer, intent(in) :: nq, nl, nf
+    integer, intent(in) :: gl(nl, nq)
+    real(kind=dp), intent(in) :: cen(2, nq)
+    integer, allocatable, intent(out) :: perm(:)
+    integer, allocatable :: qlist(:), lab(:), np(:), nql(:), cntf(:), lvl(:), vis(:), qmark(:)
+    integer, allocatable :: nst(:), lmn(:), lmx(:)
+    logical, allocatable :: done(:)
+    integer :: nout, nlab, q, a, f, i, stamp, nstamp
+    !> the balance window of a split: 30-70 % (foil n5: nnz(L) 3.60e8; 3.67e8
+    !! with 40-60 %, 3.94e8 for the plain cut at half)
+    real(kind=dp), parameter :: wfrac = 0.3_dp
+    allocate(perm(nf), qlist(nq), lab(nq), np(nf + 1), done(nf), cntf(nf), lvl(nq), vis(nq), qmark(nq))
+    allocate(nst(nf), lmn(nf), lmx(nf))
+    nst = 0; nstamp = 0
+    np = 0
+    do q = 1, nq
+       do a = 1, nl
+          f = gl(a, q)
+          if (f .gt. 0) np(f + 1) = np(f + 1) + 1
+       end do
+    end do
+    np(1) = 1
+    do f = 1, nf
+       np(f + 1) = np(f + 1) + np(f)
+    end do
+    allocate(nql(np(nf + 1) - 1))
+    cntf = 0
+    do q = 1, nq
+       do a = 1, nl
+          f = gl(a, q)
+          if (f .le. 0) cycle
+          nql(np(f) + cntf(f)) = q
+          cntf(f) = cntf(f) + 1
+       end do
+    end do
+    do q = 1, nq
+       qlist(q) = q
+    end do
+    lab = 0; done = .false.; nout = 0; nlab = 0; qmark = 0; stamp = 0
+    call rec(1, nq, 0)
+    if (nout .ne. nf) call neko_error('extruded: quad nested dissection lost nodes')
+  contains
+    !> breadth-first search from quad q0 over the quads with label lb;
+    !! visit order in vis(1:nv), levels in lvl
+    subroutine bfs(q0, lb, nvis)
+      integer, intent(in) :: q0, lb
+      integer, intent(out) :: nvis
+      integer :: head, qq, aa, ff, j, q2
+      stamp = stamp + 1
+      nvis = 1; vis(1) = q0; lvl(q0) = 0; qmark(q0) = stamp
+      head = 1
+      do while (head .le. nvis)
+         qq = vis(head); head = head + 1
+         do aa = 1, nl
+            ff = gl(aa, qq)
+            if (ff .le. 0) cycle
+            if (done(ff)) cycle
+            do j = np(ff), np(ff + 1) - 1
+               q2 = nql(j)
+               if (lab(q2) .ne. lb .or. qmark(q2) .eq. stamp) cycle
+               qmark(q2) = stamp
+               lvl(q2) = lvl(qq) + 1
+               nvis = nvis + 1; vis(nvis) = q2
+            end do
+         end do
+      end do
+    end subroutine bfs
+
+    recursive subroutine rec(lo, hi, lb)
+      integer, intent(in) :: lo, hi, lb
+      integer :: mid, l1, l2, ii, aa, ff, j, ns, nvis, cut, half, k
+      integer :: s1, s2, c1, c2, ns1, ns2, wcut
+      logical :: h1, h2
+      integer, allocatable :: sep(:), tmp(:)
+      if (hi .eq. lo) then
+         do aa = 1, nl
+            ff = gl(aa, qlist(lo))
+            if (ff .le. 0) cycle
+            if (done(ff)) cycle
+            done(ff) = .true.
+            nout = nout + 1
+            perm(nout) = ff
+         end do
+         return
+      end if
+      ! pseudo-peripheral start: the last quad of a search from the first one;
+      ! the level sets from it and from the far end of its search, each cut at
+      ! the level boundary with the smallest separator in a balance window;
+      ! the better of the two
+      call bfs(qlist(lo), lb, nvis)
+      s1 = vis(nvis)
+      call bfs(s1, lb, nvis)
+      wcut = 0
+      if (nvis .eq. hi - lo + 1 .and. nvis .ge. 8) then
+         s2 = vis(nvis)
+         call window_cut(nvis, c1, ns1)
+         call bfs(s2, lb, nvis)
+         call window_cut(nvis, c2, ns2)
+         if (c1 .gt. 0 .and. (c2 .eq. 0 .or. ns1 .le. ns2)) then
+            call bfs(s1, lb, nvis)
+            wcut = c1
+         else
+            wcut = c2
+         end if
+      end if
+      ! the visited quads in level order first (BFS order), the rest after
+      allocate(tmp(hi - lo + 1))
+      tmp(1:nvis) = vis(1:nvis)
+      k = nvis
+      do ii = lo, hi
+         if (qmark(qlist(ii)) .ne. stamp) then
+            k = k + 1; tmp(k) = qlist(ii)
+         end if
+      end do
+      qlist(lo:hi) = tmp
+      ! cut at the end of the level that reaches half of the subset
+      half = (hi - lo + 1) / 2
+      if (nvis .gt. half) then
+         cut = half
+         do while (cut .lt. nvis - 1)
+            if (lvl(vis(cut + 1)) .ne. lvl(vis(cut))) exit
+            cut = cut + 1
+         end do
+         ! a level containing everything after half: cut before it instead
+         if (cut .ge. nvis - 1 .and. lvl(vis(half)) .eq. lvl(vis(nvis))) then
+            cut = half
+            do while (cut .gt. 1)
+               if (lvl(vis(cut)) .ne. lvl(vis(cut + 1))) exit
+               cut = cut - 1
+            end do
+         end if
+      else
+         cut = nvis   ! a disconnected subset: the component first
+      end if
+      if (wcut .gt. 0) cut = wcut
+      cut = max(1, min(cut, hi - lo))
+      mid = lo + cut - 1
+      nlab = nlab + 1; l1 = nlab
+      nlab = nlab + 1; l2 = nlab
+      lab(qlist(lo:mid)) = l1
+      lab(qlist(mid + 1:hi)) = l2
+      ! the separator: free nodes of the first half touching the second
+      allocate(sep(64))
+      ns = 0
+      do ii = lo, mid
+         do aa = 1, nl
+            ff = gl(aa, qlist(ii))
+            if (ff .le. 0) cycle
+            if (done(ff)) cycle
+            h2 = .false.
+            do j = np(ff), np(ff + 1) - 1
+               if (lab(nql(j)) .eq. l2) h2 = .true.
+            end do
+            if (h2) then
+               done(ff) = .true.
+               ns = ns + 1
+               if (ns .gt. size(sep)) call grow(sep)
+               sep(ns) = ff
+            end if
+         end do
+      end do
+      call rec(lo, mid, l1)
+      call rec(mid + 1, hi, l2)
+      do j = 1, ns
+         nout = nout + 1
+         perm(nout) = sep(j)
+      end do
+    end subroutine rec
+
+    !> for the level sets in vis(1:nvis)/lvl: the cut after the level whose
+    !! separator (free nodes in quads on both sides), relative to the balance,
+    !! is smallest among the cuts with wfrac .. 1 - wfrac of the quads on each
+    !! side; cut: quads before it (0: none); nsep: the score
+    subroutine window_cut(nvis, cut, nsep)
+      integer, intent(in) :: nvis
+      integer, intent(out) :: cut, nsep
+      integer, allocatable :: dif(:), nlev(:)
+      integer :: ii, qq, aa, ff, maxl, l, sp, na, lo4, hi6
+      real(kind=dp) :: sc, sbest
+      maxl = lvl(vis(nvis))
+      allocate(dif(0:maxl + 1), nlev(0:maxl))
+      dif = 0; nlev = 0
+      nstamp = nstamp + 2
+      do ii = 1, nvis
+         qq = vis(ii)
+         nlev(lvl(qq)) = nlev(lvl(qq)) + 1
+         do aa = 1, nl
+            ff = gl(aa, qq)
+            if (ff .le. 0) cycle
+            if (done(ff)) cycle
+            if (nst(ff) .ne. nstamp) then
+               nst(ff) = nstamp; lmn(ff) = lvl(qq); lmx(ff) = lvl(qq)
+            else
+               lmn(ff) = min(lmn(ff), lvl(qq)); lmx(ff) = max(lmx(ff), lvl(qq))
+            end if
+         end do
+      end do
+      do ii = 1, nvis
+         qq = vis(ii)
+         do aa = 1, nl
+            ff = gl(aa, qq)
+            if (ff .le. 0) cycle
+            if (nst(ff) .ne. nstamp) cycle
+            nst(ff) = nstamp + 1
+            if (lmx(ff) .gt. lmn(ff)) then
+               dif(lmn(ff)) = dif(lmn(ff)) + 1
+               dif(lmx(ff)) = dif(lmx(ff)) - 1
+            end if
+         end do
+      end do
+      lo4 = int(wfrac * nvis); hi6 = nvis - lo4
+      cut = 0; nsep = huge(1); sbest = huge(1.0_dp)
+      sp = 0; na = 0
+      do l = 0, maxl - 1
+         sp = sp + dif(l); na = na + nlev(l)
+         if (na .lt. max(lo4, 1) .or. na .gt. hi6) cycle
+         ! the separator relative to the balance (1 for equal halves)
+         sc = real(sp, dp) * nvis / (2.0_dp * min(na, nvis - na))
+         if (sc .lt. sbest) then
+            cut = na; nsep = sp; sbest = sc
+         end if
+      end do
+      nsep = int(min(sbest, real(huge(1) / 2, dp)))
+    end subroutine window_cut
+
+    subroutine grow(v)
+      integer, allocatable, intent(inout) :: v(:)
+      integer, allocatable :: t(:)
+      allocate(t(2 * size(v)))
+      t(1:size(v)) = v
+      call move_alloc(t, v)
+    end subroutine grow
+  end subroutine quad_nd
+
+  !> sort a ascending, carrying b (heapsort)
+  subroutine sort_real_pair(a, b, n)
+    integer, intent(in) :: n
+    real(kind=dp), intent(inout) :: a(:)
+    integer, intent(inout) :: b(:)
+    integer :: i, tb
+    real(kind=dp) :: ta
+    do i = n / 2, 1, -1
+       call sift(i, n)
+    end do
+    do i = n, 2, -1
+       ta = a(1); a(1) = a(i); a(i) = ta
+       tb = b(1); b(1) = b(i); b(i) = tb
+       call sift(1, i - 1)
+    end do
+  contains
+    subroutine sift(lo, hi)
+      integer, intent(in) :: lo, hi
+      integer :: root, child, tt
+      real(kind=dp) :: tr
+      root = lo
+      do while (2 * root .le. hi)
+         child = 2 * root
+         if (child .lt. hi) then
+            if (a(child) .lt. a(child + 1)) child = child + 1
+         end if
+         if (a(root) .lt. a(child)) then
+            tr = a(root); a(root) = a(child); a(child) = tr
+            tt = b(root); b(root) = b(child); b(child) = tt
+            root = child
+         else
+            return
+         end if
+      end do
+    end subroutine sift
+  end subroutine sort_real_pair
+
+  !> rank 0: the CSR pattern (both triangles, 1-based) of the 2D matrix on the free nodes
+  subroutine plane_pattern(qc, eid, nq, nv, ned, nn, lx, fid, nf, ia, ja)
+    integer, intent(in) :: qc(:,:), eid(:,:), nq, nv, ned, nn, lx, fid(:), nf
+    integer, allocatable, intent(out) :: ia(:), ja(:)
+    integer, allocatable :: gl(:,:), nep(:), ne(:), mark(:), rowlen(:)
+    integer :: q, a, b, i, k, nl, col, cnt, pos, row
+    nl = lx * lx
+    allocate(gl(nl, nq))
+    do q = 1, nq
+       call quad_canon_nodes(qc(:, q), q, lx, nv, ned, eid, gl(:, q))
+    end do
+    allocate(nep(nn + 1), ne(nl * nq), rowlen(nn))
+    nep = 0
+    do q = 1, nq
+       do a = 1, nl
+          nep(gl(a, q) + 1) = nep(gl(a, q) + 1) + 1
+       end do
+    end do
+    nep(1) = 1
+    do i = 1, nn
+       nep(i + 1) = nep(i + 1) + nep(i)
+    end do
+    rowlen = 0
+    do q = 1, nq
+       do a = 1, nl
+          i = gl(a, q)
+          ne(nep(i) + rowlen(i)) = q
+          rowlen(i) = rowlen(i) + 1
+       end do
+    end do
+    allocate(ia(nf + 1), mark(nf))
+    mark = 0
+    ia(1) = 1
+    do i = 1, nn
+       if (fid(i) .eq. 0) cycle
+       cnt = 0
+       do k = nep(i), nep(i + 1) - 1
+          q = ne(k)
+          do b = 1, nl
+             col = fid(gl(b, q))
+             if (col .eq. 0) cycle
+             if (mark(col) .ne. fid(i)) then
+                mark(col) = fid(i); cnt = cnt + 1
+             end if
+          end do
+       end do
+       ia(fid(i) + 1) = ia(fid(i)) + cnt
+    end do
+    allocate(ja(ia(nf + 1) - 1))
+    mark = 0
+    do i = 1, nn
+       if (fid(i) .eq. 0) cycle
+       row = fid(i)
+       pos = ia(row)
+       do k = nep(i), nep(i + 1) - 1
+          q = ne(k)
+          do b = 1, nl
+             col = fid(gl(b, q))
+             if (col .eq. 0) cycle
+             if (mark(col) .ne. row) then
+                mark(col) = row; ja(pos) = col; pos = pos + 1
+             end if
+          end do
+       end do
+       call isort(ja(ia(row):ia(row + 1) - 1))
+    end do
+  end subroutine plane_pattern
 
 end module extruded

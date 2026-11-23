@@ -80,6 +80,10 @@ if has fdm; then
     *) DEV+=("$HERE/fdm/fdm_dev.hip:fdm_dev:") ;;
   esac
 fi
+# extruded's CPU path uses quasi2d's plane solver; its two files are compiled on every backend
+if has extruded || has quasi2d; then
+  F90+=("$HERE/quasi2d/q2d_spchol.f90" "$HERE/quasi2d/q2d_plane.f90")
+fi
 if has extruded; then
   F90+=("$HERE/extruded/ext_spchol.f90" "$HERE/extruded/extruded.f90"); REG+=(extruded)
   case "$BACKEND" in
@@ -88,7 +92,7 @@ if has extruded; then
   esac
 fi
 if has quasi2d; then
-  F90+=("$HERE/quasi2d/q2d_spchol.f90" "$HERE/quasi2d/q2d_plane.f90" "$HERE/quasi2d/quasi2d.f90"); REG+=(quasi2d)
+  F90+=("$HERE/quasi2d/quasi2d.f90"); REG+=(quasi2d)
 fi
 if has rs_phmg; then
   RSFLAG=""; [ "$PREC" = sp ] && RSFLAG=-DRS_REAL_SP

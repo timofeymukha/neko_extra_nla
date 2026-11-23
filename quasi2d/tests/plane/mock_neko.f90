@@ -1,6 +1,6 @@
 ! Minimal stand-ins for the Neko modules q2d_plane uses (standalone tests only).
 module num_types
-  integer, parameter :: dp = kind(1.0d0), i8 = selected_int_kind(18)
+  integer, parameter :: sp = kind(1.0), dp = kind(1.0d0), i8 = selected_int_kind(18)
 end module num_types
 
 module comm

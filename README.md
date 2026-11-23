@@ -11,7 +11,7 @@ This is a collection of linear solvers (`ksp_t`) and preconditioners (`pc_t`) fo
 | Folder | JSON type(s) | Kind | Use it for |
 |---|---|---|---|
 | [`fdm/`](fdm/README.md) | `fdm` | pc + solver | Pressure, velocity and scalars on an **axis-aligned box of hexahedra** (tensor-product grid). It is an exact direct solve by fast diagonalization, so each solve takes 1 iteration. |
-| [`extruded/`](extruded/README.md) | `extruded` | pc + solver | The **pressure on extruded meshes**: a 2D quad mesh, possibly curved, extruded in z. It is an exact direct solve, one sparse Cholesky per z mode. |
+| [`extruded/`](extruded/README.md) | `extruded` | pc + solver | The **pressure on extruded meshes**: a 2D quad mesh, possibly curved, extruded in z. It is an exact direct solve, one sparse Cholesky per z mode; on the CPU the 2D planes are distributed over teams of ranks. It uses `quasi2d`'s plane solver. |
 | [`quasi2d/`](quasi2d/README.md) | `quasi2d` | pc + solver | **Quasi-2D cases**: one element thick in z, periodic in z, like Neko's 2D examples. It handles the pressure, the velocity (standard and full-stress formulations) and scalars. Coefficients may vary in (x, y), e.g. $\nu_t(x, y)$. It is a direct solve, distributed over all ranks. |
 | [`rs_phmg/`](rs_phmg/README.md) | `rs_phmg` | pc | The **pressure on bad meshes**: very high aspect ratios, boundary-layer stacks, start-up transients where `phmg` stalls. It is p-multigrid with a column-line smoother and an aggregation coarse level. Any hexahedral mesh. |
 | [`phmgx/`](phmgx/README.md) | `phmgx` | pc | Neko's `phmg` with a stronger tree-AMG coarse level (Jacobi-scaled Chebyshev, exact coarse diagonal, deeper hierarchy). Use it where `phmg` struggles but converges. Any mesh. |
@@ -35,7 +35,7 @@ This is a collection of linear solvers (`ksp_t`) and preconditioners (`pc_t`) fo
 | Type | Mesh | Coefficients $h_1$, $h_2$ | Boundary conditions | CPU | CUDA | HIP | Neko precision |
 |---|---|---|---|---|---|---|---|
 | `fdm` | an axis-aligned box on a tensor-product grid, no deformation | constant for an exact solve; otherwise it is a preconditioner (logged) | Dirichlet on whole box faces, Neumann, periodic; no symmetry/mixed conditions; a periodic direction must not have exactly 2 elements | yes | yes (GH200) | yes (MI300A) | dp only |
-| `extruded` | a 2D quad mesh (curved allowed) extruded along z, any layers, z periodic or not | constant (the pressure); the solver type refuses anything else | Dirichlet/Neumann, a Dirichlet set independent of z; at least one Dirichlet node; periodicity only between the z ends | yes | compiles; untested | yes (MI300A) | dp, sp |
+| `extruded` | a 2D quad mesh (curved allowed) extruded along z, any layers, z periodic or not | constant (the pressure); the solver type refuses anything else | Dirichlet/Neumann, a Dirichlet set independent of z; at least one Dirichlet node; periodicity only between the z ends | yes, any number of ranks | compiles; untested | yes (MI300A) | dp, sp |
 | `quasi2d` | one element thick in z, z periodic (Neko's "2D" cases) | any $h_1(x, y)$, $h_2(x, y)$; z-dependent coefficients use their z average (then it is a preconditioner) | Dirichlet/Neumann, z-independent Dirichlet set, periodic in x/y allowed; no symmetry/mixed conditions | yes | no | no | dp (tested) |
 | `rs_phmg` | any hexahedral mesh | any (it is a preconditioner) | any of Neko's | yes | yes (H100) | yes (MI300A, sp) | dp, sp |
 | `phmgx` | any | any | any | yes | yes (H100) | should work; untested | dp, sp |
@@ -68,7 +68,7 @@ export PKG_CONFIG_PATH=<neko install>/lib/pkgconfig:$PKG_CONFIG_PATH   # the Nek
   - `CUDA_ARCH` (default `-arch=sm_90`) and `CUDA_HOME`;
   - `HIP_ARCH` (default `--offload-arch=gfx942`) and `ROCM_PATH`.
 
-**2. Neko's `makeneko`.** This works for `fdm`, `extruded`, `quasi2d`, `cgmrs` and `diagnostics`; the exact lines are in their READMEs.
+**2. Neko's `makeneko`.** This works for `fdm`, `extruded`, `quasi2d`, `cgmrs` and `diagnostics`; the exact lines are in their READMEs. `extruded` also needs `quasi2d/q2d_spchol.f90` and `quasi2d/q2d_plane.f90`.
 - It does not work for `rs_phmg`, on any backend. makeneko cannot link the cuBLAS/cuSOLVER or rocBLAS/rocSOLVER libraries the kernels need. Its generated driver also imports every module without `only`, which makes a stub routine name ambiguous on the CPU.
 - Use `build.sh` for `rs_phmg` and `phmgx`.
 
@@ -77,8 +77,8 @@ export PKG_CONFIG_PATH=<neko install>/lib/pkgconfig:$PKG_CONFIG_PATH   # the Nek
 | Folder | Source | Commit |
 |---|---|---|
 | `fdm` | `box_solvers/src/neko-fdm` | a6a29a2 |
-| `extruded` | `box_solvers/src/neko-extruded` | f64444e |
-| `quasi2d` | `box_solvers/src/neko-quasi2d` | 66526d4 |
+| `extruded` | `box_solvers/src/neko-extruded` | 76fcdb2 |
+| `quasi2d` | `box_solvers/src/neko-quasi2d` | ad6ecc8 |
 | `rs_phmg`, `phmgx`, `cgmrs`, `diagnostics` | `robust_solvers/src/neko_types` | 00b2b3d |
 
 `rs_phmg.f90`, `phmgx.f90` and the `tamgx_*` modules are derived from Neko's `phmg` and tree-AMG (BSD-3-Clause, the Neko authors); their license headers are kept.
@@ -90,5 +90,5 @@ The files are copies of the committed sources, with two changes:
 - `cgmrs/rs_cgmrs.f90` computes the smoothed residual norm directly instead of by a recurrence that stopped solves early (see `cgmrs/README.md`).
 
 The method write-ups are in the projects' logbooks and briefs:
-- `box_solvers`: briefs 3-6, logbooks 2026-10-12 to 2026-10-28;
+- `box_solvers`: briefs 3-6, logbooks 2026-10-12 to 2026-10-28 and 2026-11-17, -18 (extruded's CPU path);
 - `robust_solvers`: brief 6 and the technical report of 2026-10-14.

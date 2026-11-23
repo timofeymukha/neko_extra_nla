@@ -107,6 +107,8 @@ cp <neko>/examples/2d_cylinder/2d_cylinder.nmsh .
 mpirun -n 4 ./neko_q2d q2d.case
 ```
 
+**The plane solver is shared with `extruded`**, whose CPU path runs `q2d_plane` on teams of ranks. For it, `setup` takes an optional communicator (and a column communicator over which only the lead team's ordering is passed on), the factors can be kept in fp32 (`plane_t%g32`), and callers may send only the lower-triangle contributions. Without these arguments quasi2d behaves as before.
+
 **Standalone test of the plane solver** (no Neko; it uses the mock modules in `tests/plane/`):
 
 ```sh
@@ -114,7 +116,7 @@ mpifort -O2 tests/plane/mock_neko.f90 q2d_spchol.f90 q2d_plane.f90 tests/plane/t
 mpirun -n 4 ./test_plane 40          # 40 x 40 elements (lx = 8); args: E [nr] [nm] [-2]
 ```
 
-The test builds the whole matrix on every rank, so keep it small, or use few ranks for large E.
+The test builds the whole matrix on every rank, so keep it small, or use few ranks for large E. `Q2D_G32=1` stores the factors in fp32.
 
 ## Status
 
@@ -133,6 +135,8 @@ The test builds the whole matrix on every rank, so keep it small, or use few ran
   - serial ordering and symbolic factorization: 6 s per scalar plane, 23 s for the (u, v) plane;
   - parallel numeric factorization: 0.8 s and 3.7 s.
 - With full stress on 384 ranks it breaks even with Neko after about 60 steps.
+
+**2026-11-17/18 (for extruded):** the sweep and the factorization now process all of a rank's local subtrees before the distributed fronts. In plain postorder a rank reached a distributed front before its partners had finished their subtrees, which serialized the group; sweeps are about 2× faster on large planes. quasi2d's residuals are unchanged to round-off.
 
 **Open:**
 - the device backend;
