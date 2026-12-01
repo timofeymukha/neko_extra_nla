@@ -45,7 +45,8 @@ case "$BACKEND" in
 esac
 
 if [ "${COMPONENTS[*]}" = all ]; then
-  COMPONENTS=(fdm rs_phmg phmgx cgmrs diagnostics)
+  COMPONENTS=(rs_phmg phmgx cgmrs diagnostics)
+  [ "$PREC" = dp ] && COMPONENTS+=(fdm)
   [ "$BACKEND" != CUDA ] && COMPONENTS+=(extruded)
   [ "$BACKEND" = CPU ] && COMPONENTS+=(quasi2d)
 fi
@@ -57,12 +58,15 @@ for c in "${COMPONENTS[@]}"; do
   esac
 done
 
-# Backend restrictions (see each component's README)
+# Backend and precision restrictions (see each component's README)
+if has fdm && [ "$PREC" != dp ]; then
+  echo "error: fdm needs a double-precision Neko" >&2; exit 1
+fi
 if has quasi2d && [ "$BACKEND" != CPU ]; then
   echo "error: quasi2d supports the CPU backend only" >&2; exit 1
 fi
 if has extruded && [ "$BACKEND" = CUDA ]; then
-  echo "warning: extruded has only been run with HIP and on the host; its CUDA branch is untested" >&2
+  echo "note: extruded's CUDA branch has run on H100 and on a single RTX 5060; HIP is the most tested device backend" >&2
 fi
 if has diagnostics && [ "$BACKEND" != CPU ]; then
   echo "warning: the diagnostics types run on the CPU backend only (they stop with an error on a device)" >&2

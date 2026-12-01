@@ -56,7 +56,7 @@ $$\big(h_1 A_{xy} + (h_1 \lambda_k + h_2)\, B_{xy}\big)\, \hat u_k = (S^{\mathsf
 - **Backends:**
   - **HIP:** tested on MI300A;
   - **CPU:** the teams path, tested from 1 to 384 ranks (one 192-core node, partly oversubscribed); not yet on several nodes, and not with the Fujitsu compiler;
-  - **CUDA:** the CUDA branch of `ext_dev.hip` compiles with nvcc but has never run.
+  - **CUDA:** the CUDA branch of `ext_dev.hip`; runs in production on H100 (another project, built as `ext_dev.cu` with makeneko) and was checked on 1 RTX 5060 with Neko develop f4b9c35.
 - **Precision:** double- and single-precision Neko. **In single-precision Neko, use it inside `gmres`/`cg`.** The solver type alone converges slowly there, because Neko's fp32 operator differs from the fp64-assembled one by Neko's metric error.
 
 ## Build

@@ -6,6 +6,8 @@ This is a collection of linear solvers (`ksp_t`) and preconditioners (`pc_t`) fo
 
 **Requirement:** Neko `develop` at or after **77243ce** ("Add deferred init and free to precon, fixes type injection", #2845). Older Neko cannot initialize injected preconditioners.
 
+**Last checked against** Neko `develop` **f4b9c35** (2026-12-01): every type builds and runs on the CPU (dp, and sp for the types that support it) and on CUDA (dp, the GPU-capable types). On the CPU in dp the results are identical to those on the earlier Neko (see the notes at the end).
+
 ## What is here
 
 | Folder | JSON type(s) | Kind | Use it for |
@@ -35,7 +37,7 @@ This is a collection of linear solvers (`ksp_t`) and preconditioners (`pc_t`) fo
 | Type | Mesh | Coefficients $h_1$, $h_2$ | Boundary conditions | CPU | CUDA | HIP | Neko precision |
 |---|---|---|---|---|---|---|---|
 | `fdm` | an axis-aligned box on a tensor-product grid, no deformation | constant for an exact solve; otherwise it is a preconditioner (logged) | Dirichlet on whole box faces, Neumann, periodic; no symmetry/mixed conditions; a periodic direction must not have exactly 2 elements | yes | yes (GH200) | yes (MI300A) | dp only |
-| `extruded` | a 2D quad mesh (curved allowed) extruded along z, any layers, z periodic or not | constant (the pressure); the solver type refuses anything else | Dirichlet/Neumann, a Dirichlet set independent of z; at least one Dirichlet node; periodicity only between the z ends | yes, any number of ranks | compiles; untested | yes (MI300A) | dp, sp |
+| `extruded` | a 2D quad mesh (curved allowed) extruded along z, any layers, z periodic or not | constant (the pressure); the solver type refuses anything else | Dirichlet/Neumann, a Dirichlet set independent of z; at least one Dirichlet node; periodicity only between the z ends | yes, any number of ranks | yes (H100, RTX 5060) | yes (MI300A) | dp, sp |
 | `quasi2d` | one element thick in z, z periodic (Neko's "2D" cases) | any $h_1(x, y)$, $h_2(x, y)$; z-dependent coefficients use their z average (then it is a preconditioner) | Dirichlet/Neumann, z-independent Dirichlet set, periodic in x/y allowed; no symmetry/mixed conditions | yes | no | no | dp (tested) |
 | `rs_phmg` | any hexahedral mesh | any (it is a preconditioner) | any of Neko's | yes | yes (H100) | yes (MI300A, sp) | dp, sp |
 | `phmgx` | any | any | any | yes | yes (H100) | should work; untested | dp, sp |
@@ -85,10 +87,25 @@ export PKG_CONFIG_PATH=<neko install>/lib/pkgconfig:$PKG_CONFIG_PATH   # the Nek
 
 **License:** BSD-3-Clause (`LICENSE`), the same terms as Neko.
 
-The files are copies of the committed sources, with two changes:
+The files are copies of the committed sources, with three changes:
 - `rs_phmg/rs_line_hip.cpp` defines `cudaMalloc`/`cudaFree` for the HIP build (see `rs_phmg/README.md`);
-- `cgmrs/rs_cgmrs.f90` computes the smoothed residual norm directly instead of by a recurrence that stopped solves early (see `cgmrs/README.md`).
+- `cgmrs/rs_cgmrs.f90` computes the smoothed residual norm directly instead of by a recurrence that stopped solves early (see `cgmrs/README.md`);
+- `rs_phmg/rs_phmg.f90` and `phmgx/phmgx.f90` use the profiling region ID 23 for `PHMG_solve`, as Neko's `phmg` does since develop 69c6186 (#2920). The old ID 8 is also HSMG's: with runtime statistics enabled, a run using both would stop with "Profile region renamed".
 
 The method write-ups are in the projects' logbooks and briefs:
 - `box_solvers`: briefs 3-6, logbooks 2026-10-12 to 2026-10-28 and 2026-11-17, -18 (extruded's CPU path);
 - `robust_solvers`: brief 6 and the technical report of 2026-10-14.
+
+## Compatibility check with Neko develop f4b9c35 (2026-12-01)
+
+- **Builds** (`build.sh`, and makeneko for `fdm`, `extruded`, `quasi2d`, `cgmrs`, `diagnostics`): CPU dp and sp, CUDA dp (sm_120). No new compiler warnings. HIP was not rebuilt.
+- **Runs:** every example of this collection for 10-18 steps (4 ranks on the CPU, 1 RTX 5060 on CUDA), plus `rs_cg_lanczos` with `rs_jacobi`.
+  - **CPU dp:** iteration counts identical, and residuals equal to round-off, to the same runs on the previously used Neko (b5ea80f).
+  - **CPU sp:** all run; Neko's tolerances below fp32 round-off are not reached, as before (`quasi2d` is tested in dp only, and `extruded` in sp belongs inside `gmres`/`cg`).
+  - **CUDA dp:** iteration counts within a few percent of the CPU runs (variable time steps); `fdm` and `extruded` reach round-off.
+- **Neko changes reviewed** that touch these types:
+  - Krylov solvers are now built from their JSON block (`init_from_json`, #2898/#2914). Its default calls the type's `init`, which our solver types use unchanged.
+  - Device gather-scatter no longer syncs the host (#2904). Our device code runs on Neko's `glb_cmd_queue` (`fdm`) or synchronizes the device at its entry points (`extruded`, `rs_phmg`).
+  - `mask_t` keeps a separate device copy (#2902) and `dofmap%global_size()` is 64-bit (#2901); neither is used here.
+  - The PHMG profiling region ID (#2920): adopted, see above.
+
