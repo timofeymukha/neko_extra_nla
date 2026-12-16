@@ -6,7 +6,7 @@ This is a collection of linear solvers (`ksp_t`) and preconditioners (`pc_t`) fo
 
 **Requirement:** Neko `develop` at or after **77243ce** ("Add deferred init and free to precon, fixes type injection", #2845). Older Neko cannot initialize injected preconditioners.
 
-**Last checked against** Neko `develop` **f4b9c35** (2026-12-01): every type builds and runs on the CPU (dp, and sp for the types that support it) and on CUDA (dp, the GPU-capable types). On the CPU in dp the results are identical to those on the earlier Neko (see the notes at the end).
+**Last checked against** Neko `develop` **f4b9c35** (2026-12-01; `fdm`, updated since, against **2088057**, 2026-12-10): every type builds and runs on the CPU (dp, and sp for the types that support it) and on CUDA (dp, the GPU-capable types). On the CPU in dp the results are identical to those on the earlier Neko (see the notes at the end).
 
 ## What is here
 
@@ -36,7 +36,7 @@ This is a collection of linear solvers (`ksp_t`) and preconditioners (`pc_t`) fo
 
 | Type | Mesh | Coefficients $h_1$, $h_2$ | Boundary conditions | CPU | CUDA | HIP | Neko precision |
 |---|---|---|---|---|---|---|---|
-| `fdm` | an axis-aligned box on a tensor-product grid, no deformation | constant for an exact solve; otherwise it is a preconditioner (logged) | Dirichlet on whole box faces, Neumann, periodic; no symmetry/mixed conditions; a periodic direction must not have exactly 2 elements | yes | yes (GH200) | yes (MI300A) | dp only |
+| `fdm` | an axis-aligned box on a tensor-product grid, no deformation | constant for an exact solve; otherwise it is a preconditioner (logged) | Dirichlet on whole box faces, Neumann, periodic; no symmetry/mixed conditions; a periodic direction must not have exactly 2 elements | yes | yes (GH200, B300, RTX 2070) | an earlier version (MI300A) | dp, sp |
 | `extruded` | a 2D quad mesh (curved allowed) extruded along z, any layers, z periodic or not | constant (the pressure); the solver type refuses anything else | Dirichlet/Neumann, a Dirichlet set independent of z; at least one Dirichlet node; periodicity only between the z ends | yes, any number of ranks | yes (H100, RTX 5060) | yes (MI300A) | dp, sp |
 | `quasi2d` | one element thick in z, z periodic (Neko's "2D" cases) | any $h_1(x, y)$, $h_2(x, y)$; z-dependent coefficients use their z average (then it is a preconditioner) | Dirichlet/Neumann, z-independent Dirichlet set, periodic in x/y allowed; no symmetry/mixed conditions | yes | no | no | dp (tested) |
 | `rs_phmg` | any hexahedral mesh | any (it is a preconditioner) | any of Neko's | yes | yes (H100) | yes (MI300A, sp) | dp, sp |
@@ -70,7 +70,7 @@ export PKG_CONFIG_PATH=<neko install>/lib/pkgconfig:$PKG_CONFIG_PATH   # the Nek
   - `CUDA_ARCH` (default `-arch=sm_90`) and `CUDA_HOME`;
   - `HIP_ARCH` (default `--offload-arch=gfx942`) and `ROCM_PATH`.
 
-**2. Neko's `makeneko`.** This works for `fdm`, `extruded`, `quasi2d`, `cgmrs` and `diagnostics`; the exact lines are in their READMEs. `extruded` also needs `quasi2d/q2d_spchol.f90` and `quasi2d/q2d_plane.f90`.
+**2. Neko's `makeneko`.** This works for `fdm`, `extruded`, `quasi2d`, `cgmrs` and `diagnostics`; the exact lines are in their READMEs. `extruded` also needs `quasi2d/q2d_spchol.f90` and `quasi2d/q2d_plane.f90`. On a device, `fdm` needs the makeneko of Neko 2088057 (#2858) or later.
 - It does not work for `rs_phmg`, on any backend. makeneko cannot link the cuBLAS/cuSOLVER or rocBLAS/rocSOLVER libraries the kernels need. Its generated driver also imports every module without `only`, which makes a stub routine name ambiguous on the CPU.
 - Use `build.sh` for `rs_phmg` and `phmgx`.
 
@@ -78,7 +78,7 @@ export PKG_CONFIG_PATH=<neko install>/lib/pkgconfig:$PKG_CONFIG_PATH   # the Nek
 
 | Folder | Source | Commit |
 |---|---|---|
-| `fdm` | `box_solvers/src/neko-fdm` | a6a29a2 |
+| `fdm` | `box_solvers/src/neko-fdm` | 753c25f |
 | `extruded` | `box_solvers/src/neko-extruded` | 76fcdb2 |
 | `quasi2d` | `box_solvers/src/neko-quasi2d` | ad6ecc8 |
 | `rs_phmg`, `phmgx`, `cgmrs`, `diagnostics` | `robust_solvers/src/neko_types` | 00b2b3d |
@@ -93,10 +93,12 @@ The files are copies of the committed sources, with three changes:
 - `rs_phmg/rs_phmg.f90` and `phmgx/phmgx.f90` use the profiling region ID 23 for `PHMG_solve`, as Neko's `phmg` does since develop 69c6186 (#2920). The old ID 8 is also HSMG's: with runtime statistics enabled, a run using both would stop with "Profile region renamed".
 
 The method write-ups are in the projects' logbooks and briefs:
-- `box_solvers`: briefs 3-6, logbooks 2026-10-12 to 2026-10-28 and 2026-11-17, -18 (extruded's CPU path);
+- `box_solvers`: briefs 3-6, logbooks 2026-10-12 to 2026-10-28, 2026-11-17, -18 (extruded's CPU path) and 2026-12-10 to -16 (fdm: layout timing, FFT, single precision, options);
 - `robust_solvers`: brief 6 and the technical report of 2026-10-14.
 
 ## Compatibility check with Neko develop f4b9c35 (2026-12-01)
+
+This check was made with the `fdm` version before the update of 2026-12-16; for the present one see the Status section of [`fdm/README.md`](fdm/README.md).
 
 - **Builds** (`build.sh`, and makeneko for `fdm`, `extruded`, `quasi2d`, `cgmrs`, `diagnostics`): CPU dp and sp, CUDA dp (sm_120). No new compiler warnings. HIP was not rebuilt.
 - **Runs:** every example of this collection for 10-18 steps (4 ranks on the CPU, 1 RTX 5060 on CUDA), plus `rs_cg_lanczos` with `rs_jacobi`.

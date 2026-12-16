@@ -45,8 +45,7 @@ case "$BACKEND" in
 esac
 
 if [ "${COMPONENTS[*]}" = all ]; then
-  COMPONENTS=(rs_phmg phmgx cgmrs diagnostics)
-  [ "$PREC" = dp ] && COMPONENTS+=(fdm)
+  COMPONENTS=(rs_phmg phmgx cgmrs diagnostics fdm)
   [ "$BACKEND" != CUDA ] && COMPONENTS+=(extruded)
   [ "$BACKEND" = CPU ] && COMPONENTS+=(quasi2d)
 fi
@@ -59,9 +58,6 @@ for c in "${COMPONENTS[@]}"; do
 done
 
 # Backend and precision restrictions (see each component's README)
-if has fdm && [ "$PREC" != dp ]; then
-  echo "error: fdm needs a double-precision Neko" >&2; exit 1
-fi
 if has quasi2d && [ "$BACKEND" != CPU ]; then
   echo "error: quasi2d supports the CPU backend only" >&2; exit 1
 fi
@@ -75,14 +71,16 @@ fi
 F90=()        # Fortran sources, in dependency order
 DEV=()        # device sources: "source:object-name:extra-flags"
 LIBS=()       # extra libraries
+DEFS=()       # macros for the preprocessed (.F90) sources: Neko's backend, as makeneko passes them
+case "$BACKEND" in
+  CUDA) DEFS+=(-DHAVE_CUDA=1) ;;
+  HIP) DEFS+=(-DHAVE_HIP=1) ;;
+esac
 REG=()        # modules with a <module>_register_types routine
 
 if has fdm; then
-  F90+=("$HERE/fdm/box_fdm.f90"); REG+=(box_fdm)
-  case "$BACKEND" in
-    CPU) F90+=("$HERE/fdm/fdm_dev_stub.f90") ;;
-    *) DEV+=("$HERE/fdm/fdm_dev.hip:fdm_dev:") ;;
-  esac
+  F90+=("$HERE/fdm/box_fdm.F90"); REG+=(box_fdm)   # its CPU stand-ins are inside the module
+  [ "$BACKEND" = CPU ] || DEV+=("$HERE/fdm/fdm_dev.hip:fdm_dev:")
 fi
 # extruded's CPU path uses quasi2d's plane solver; its two files are compiled on every backend
 if has extruded || has quasi2d; then
@@ -172,6 +170,6 @@ done
 } > usr_driver.f90
 
 echo "Registering: ${REG[*]}"
-$FC ${FCFLAGS:--O3} $(pkg-config --cflags neko) "${F90[@]}" ${USER_FILES[@]+"${USER_FILES[@]}"} usr_driver.f90 \
+$FC ${FCFLAGS:--O3} ${DEFS[@]+"${DEFS[@]}"} $(pkg-config --cflags neko) "${F90[@]}" ${USER_FILES[@]+"${USER_FILES[@]}"} usr_driver.f90 \
     ${OBJ[@]+"${OBJ[@]}"} -o "$OUTABS" $(pkg-config --libs neko) "${LIBS[@]}"
 echo "built $OUTABS"

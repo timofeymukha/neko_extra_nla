@@ -29,8 +29,7 @@
    "velocity_solver": {
     "type": "cg",
     "preconditioner": {
-     "type": "fdm",
-     "verbose": true
+     "type": "fdm"
     },
     "projection_space_size": 0,
     "absolute_tolerance": 1e-09,
@@ -39,8 +38,7 @@
    "pressure_solver": {
     "type": "gmres",
     "preconditioner": {
-     "type": "fdm",
-     "verbose": true
+     "type": "fdm"
     },
     "projection_space_size": 0,
     "absolute_tolerance": 1e-09,
@@ -87,8 +85,7 @@
    "solver": {
     "type": "cg",
     "preconditioner": {
-     "type": "fdm",
-     "verbose": true
+     "type": "fdm"
     },
     "projection_space_size": 0,
     "absolute_tolerance": 1e-09,

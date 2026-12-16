@@ -28,9 +28,9 @@
    },
    "velocity_solver": {
     "type": "fdm",
+    "monitor": true,
     "preconditioner": {
-     "type": "fdm",
-     "residual": true
+     "type": "fdm"
     },
     "projection_space_size": 0,
     "absolute_tolerance": 1e-09,
@@ -38,9 +38,9 @@
    },
    "pressure_solver": {
     "type": "fdm",
+    "monitor": true,
     "preconditioner": {
-     "type": "fdm",
-     "residual": true
+     "type": "fdm"
     },
     "projection_space_size": 0,
     "absolute_tolerance": 1e-09,
@@ -86,9 +86,9 @@
    },
    "solver": {
     "type": "fdm",
+    "monitor": true,
     "preconditioner": {
-     "type": "fdm",
-     "residual": true
+     "type": "fdm"
     },
     "projection_space_size": 0,
     "absolute_tolerance": 1e-09,
